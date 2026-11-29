@@ -1,0 +1,6 @@
+{
+  "name": "LEGOMARK GST SMART",
+  "description": "Multi-login GST Invoice Extraction, BUSY Excel Generation, and IMS Reconciliation platform for LEGOMARK INDIA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
