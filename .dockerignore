@@ -1,0 +1,15 @@
+node_modules
+dist
+build
+coverage
+.git
+.gitignore
+.aistudio
+.DS_Store
+*.log
+.env
+.env.*
+!.env.example
+data
+storage
+bun.lock
