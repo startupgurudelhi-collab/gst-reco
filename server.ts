@@ -33,9 +33,12 @@ import {
   reconcileBooksVsIms,
 } from './src/server/reconciler.ts';
 import {
+  checkStorageHealth,
+  closeStorage,
   createJsonBackup,
   ensureDirectoriesSync,
   EXPORTS_DIR,
+  initializeStorage,
   readDb,
   resolveSafeStoragePath,
   UPLOADS_DIR,
@@ -92,11 +95,18 @@ function assertClientAccess(req: AuthRequest, res: express.Response): string | n
 // Health & Auth Routes
 // ---------------------------------------------------------------------------
 
-app.get('/api/health', (_req, res) => {
-  res.json({
-    ok: true,
+app.get('/api/health', async (_req, res) => {
+  const diag = await checkStorageHealth();
+  const isProduction = process.env.NODE_ENV === 'production';
+  const dbHealthy =
+    diag.activeBackend === 'postgresql' ? diag.databaseConnected : !isProduction;
+  const healthy = diag.storageWritable && dbHealthy;
+  res.status(healthy ? 200 : 503).json({
+    ok: healthy,
     service: 'LEGOMARK GST SMART',
-    databaseMode: process.env.DATABASE_URL ? 'postgresql-configured' : 'persistent-local-store',
+    databaseMode: diag.activeBackend,
+    databaseConnected: diag.databaseConnected,
+    storageWritable: diag.storageWritable,
   });
 });
 
@@ -1391,11 +1401,16 @@ app.patch('/api/staff/:userId', requireAuth, requireAdmin, async (req, res) => {
 app.get('/api/settings', requireAuth, async (_req, res) => {
   try {
     const db = await readDb();
+    const diag = await checkStorageHealth();
     res.json({
       settings: db.settings,
       deployment: {
-        databaseConfigured: Boolean(process.env.DATABASE_URL),
-        databaseTarget: process.env.DATABASE_URL ? 'External PostgreSQL (DATABASE_URL)' : 'Local Persistent Store (Set DATABASE_URL on Coolify)',
+        activeBackend: diag.activeBackend,
+        databaseConfigured: diag.databaseConfigured,
+        databaseConnected: diag.databaseConnected,
+        databaseTarget: diag.databaseTarget,
+        storageDir: diag.storageDir,
+        storageWritable: diag.storageWritable,
         geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
       },
     });
@@ -1448,7 +1463,87 @@ app.get('/api/settings/backup', requireAuth, requireAdmin, async (_req, res) => 
 // Frontend Serving (Vite Dev Middleware or Static Production Dist)
 // ---------------------------------------------------------------------------
 
+export interface GracefulShutdownOptions {
+  server: import('http').Server | null;
+  timeoutMs?: number;
+  closeStorageFn?: () => Promise<void>;
+  onComplete?: (exitCode: number) => void;
+  logger?: Pick<typeof console, 'log' | 'error'>;
+}
+
+export function createGracefulShutdownController(options: GracefulShutdownOptions) {
+  let shutdownPromise: Promise<number> | null = null;
+  const timeoutMs = options.timeoutMs ?? 10_000;
+  const closeStorageFn = options.closeStorageFn ?? closeStorage;
+  const logger = options.logger ?? console;
+
+  return function shutdown(signal: string): Promise<number> {
+    if (shutdownPromise) {
+      logger.log(`[Shutdown] Duplicate ${signal} received; shutdown already in progress.`);
+      return shutdownPromise;
+    }
+
+    shutdownPromise = (async () => {
+      logger.log(`[Shutdown] Received ${signal}. Stopping new HTTP requests...`);
+      let exitCode = 0;
+
+      if (options.server && options.server.listening) {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          await new Promise<void>((resolve, reject) => {
+            let settled = false;
+            timer = setTimeout(() => {
+              if (settled) return;
+              settled = true;
+              logger.error(
+                `[Shutdown] Timed out after ${timeoutMs}ms waiting for in-flight HTTP requests; force-closing remaining connections.`
+              );
+              if (typeof options.server?.closeAllConnections === 'function') {
+                options.server.closeAllConnections();
+              }
+              resolve();
+            }, timeoutMs);
+            if (typeof timer.unref === 'function') timer.unref();
+
+            options.server!.close((err) => {
+              if (settled) return;
+              settled = true;
+              if (timer) clearTimeout(timer);
+              if (err) reject(err);
+              else resolve();
+            });
+
+            // Close idle keep-alive sockets immediately while allowing active requests to finish
+            if (typeof options.server?.closeIdleConnections === 'function') {
+              options.server.closeIdleConnections();
+            }
+          });
+        } catch (err) {
+          exitCode = 1;
+          logger.error('[Shutdown] Error closing HTTP server:', err);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
+
+      try {
+        await closeStorageFn();
+        logger.log('[Shutdown] PostgreSQL connection pool closed safely.');
+      } catch (err) {
+        exitCode = 1;
+        logger.error('[Shutdown] Error closing PostgreSQL connection pool:', err);
+      }
+
+      options.onComplete?.(exitCode);
+      return exitCode;
+    })();
+
+    return shutdownPromise;
+  };
+}
+
 async function startServer() {
+  await initializeStorage();
   await syncEnvSuperAdminIfConfigured();
 
   if (process.env.NODE_ENV !== 'production') {
@@ -1465,8 +1560,22 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`LEGOMARK GST SMART running on http://0.0.0.0:${PORT}`);
+  });
+
+  const triggerShutdown = createGracefulShutdownController({
+    server: httpServer,
+    timeoutMs: 10_000,
+    closeStorageFn: closeStorage,
+    onComplete: (exitCode) => process.exit(exitCode),
+  });
+
+  process.on('SIGTERM', () => {
+    void triggerShutdown('SIGTERM');
+  });
+  process.on('SIGINT', () => {
+    void triggerShutdown('SIGINT');
   });
 }
 

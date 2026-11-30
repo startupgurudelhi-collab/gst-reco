@@ -700,6 +700,11 @@ async function run() {
     stdio: 'inherit',
   });
 
+  console.log('10. Running PostgreSQL & file-storage persistence tests...');
+  execFileSync(tsxBin, [path.resolve(process.cwd(), 'tests/persistence.test.ts')], {
+    stdio: 'inherit',
+  });
+
   console.log('ALL TESTS PASSED SUCCESSFULLY!');
 }
 

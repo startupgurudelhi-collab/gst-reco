@@ -11,8 +11,12 @@ interface SettingsViewProps {
 interface SettingsResponse {
   settings: AppSettings;
   deployment: {
+    activeBackend?: 'postgresql' | 'local-json';
     databaseConfigured: boolean;
+    databaseConnected?: boolean;
     databaseTarget: string;
+    storageDir?: string;
+    storageWritable?: boolean;
     geminiConfigured: boolean;
   };
 }
@@ -153,15 +157,28 @@ export function SettingsView({ token, user }: SettingsViewProps) {
           <div>
             Storage Mode: <strong className="text-slate-900">{deployment?.databaseTarget}</strong>
           </div>
+          {deployment?.storageDir && (
+            <div>
+              File Storage Path:{' '}
+              <code className="font-mono bg-slate-100 px-1.5 py-0.5 rounded">
+                {deployment.storageDir}
+              </code>{' '}
+              ({deployment.storageWritable ? 'writable' : 'check volume permissions'})
+            </div>
+          )}
           <div>
-            PostgreSQL Migration Script:{' '}
+            PostgreSQL Migrations (auto-applied safely on startup):{' '}
             <code className="font-mono bg-slate-100 px-1.5 py-0.5 rounded">
               migrations/001_initial_schema.sql
             </code>
+            ,{' '}
+            <code className="font-mono bg-slate-100 px-1.5 py-0.5 rounded">
+              migrations/002_persistence_hardening.sql
+            </code>
           </div>
           <div>
-            Persistent Volumes for Coolify: mount <code className="font-mono">/app/data</code> and{' '}
-            <code className="font-mono">/app/storage</code> and set{' '}
+            Persistent Volumes for Coolify: mount <code className="font-mono">/app/storage</code>{' '}
+            (and optionally <code className="font-mono">/app/data</code>) and configure{' '}
             <code className="font-mono">DATABASE_URL</code> in Coolify environment variables.
           </div>
         </div>
