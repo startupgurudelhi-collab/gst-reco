@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Building2,
+  FileSpreadsheet,
   FileText,
   GitCompare,
   LayoutDashboard,
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react';
 import { ClientsView } from './components/ClientsView.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
+import { Gstr1TemplateManagerView } from './components/Gstr1TemplateManagerView.tsx';
 import { ImsReconciliationView } from './components/ImsReconciliationView.tsx';
 import { InvoiceProcessingView } from './components/InvoiceProcessingView.tsx';
 import { LoginScreen } from './components/LoginScreen.tsx';
@@ -25,6 +27,7 @@ type NavKey =
   | 'clients'
   | 'processing'
   | 'reconciliation'
+  | 'gstr1_templates'
   | 'staff'
   | 'settings';
 
@@ -109,6 +112,7 @@ export default function App() {
     { key: 'clients', label: 'Clients', icon: Building2 },
     { key: 'processing', label: 'Invoice Processing', icon: FileText },
     { key: 'reconciliation', label: 'IMS Reconciliation', icon: GitCompare },
+    { key: 'gstr1_templates', label: 'GSTR-1 Templates', icon: FileSpreadsheet, adminOnly: true },
     { key: 'staff', label: 'Staff Management', icon: Users, adminOnly: true },
     { key: 'settings', label: 'Settings', icon: Settings },
   ];
@@ -290,6 +294,10 @@ export default function App() {
               onSelectClient={(id) => setActiveClientId(id)}
               onNavigateClients={() => setNav('clients')}
             />
+          )}
+
+          {nav === 'gstr1_templates' && user.role === 'admin' && (
+            <Gstr1TemplateManagerView token={token} />
           )}
 
           {nav === 'staff' && user.role === 'admin' && (

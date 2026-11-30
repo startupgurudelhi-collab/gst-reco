@@ -705,6 +705,16 @@ async function run() {
     stdio: 'inherit',
   });
 
+  console.log('11. Running GSTR-1 Preparation module tests...');
+  execFileSync(tsxBin, [path.resolve(process.cwd(), 'tests/gstr1Module.test.ts')], {
+    stdio: 'inherit',
+  });
+
+  console.log('12. Running Purchase tax resolution, 50 MB limit, chunking & progress tests...');
+  execFileSync(tsxBin, [path.resolve(process.cwd(), 'tests/purchaseUxAndLimits.test.ts')], {
+    stdio: 'inherit',
+  });
+
   console.log('ALL TESTS PASSED SUCCESSFULLY!');
 }
 

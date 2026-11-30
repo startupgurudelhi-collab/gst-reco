@@ -1,10 +1,83 @@
 export type UserRole = 'admin' | 'staff';
 
-export type DocumentCategory = 'sales' | 'purchase';
+export type DocumentCategory = 'sales' | 'purchase' | 'credit_note' | 'debit_note';
 
 export type InvoiceDocType = 'Invoice' | 'Credit Note' | 'Debit Note';
+export type CreditDebitNoteType = 'Credit Note' | 'Debit Note';
+export type Gstr1SupplyType =
+  | 'Regular'
+  | 'SEZ with payment'
+  | 'SEZ without payment'
+  | 'Deemed Export';
+export type CdnSupplyClassification =
+  | 'auto'
+  | 'Regular'
+  | 'SEZ with payment'
+  | 'SEZ without payment'
+  | 'Deemed Export'
+  | 'B2CL'
+  | 'EXPWP'
+  | 'EXPWOP';
 
-export type ReviewStatus = 'Verified' | 'Needs Review' | 'Error';
+export const MAX_PDF_UPLOAD_MB = 50;
+export const MAX_PDF_UPLOAD_BYTES = MAX_PDF_UPLOAD_MB * 1024 * 1024; // 52,428,800 bytes
+
+export type ReviewStatus = 'Verified' | 'Needs Review' | 'Error' | 'On Hold';
+
+export type TaxDiscrepancyResolutionAction =
+  | 'accept_computed_tax'
+  | 'correct_invoice_values'
+  | 'keep_on_hold';
+
+export interface TaxTotalsSnapshot {
+  taxable: string;
+  cgst: string;
+  sgst: string;
+  igst: string;
+  cess: string;
+  invoiceTotal: string;
+}
+
+export interface TaxDiscrepancyResolution {
+  action: TaxDiscrepancyResolutionAction;
+  reason: string;
+  resolvedBy: string;
+  resolvedByName?: string;
+  resolvedAt: string;
+  printedTotals: TaxTotalsSnapshot;
+  approvedTotals: TaxTotalsSnapshot;
+}
+
+export interface OriginalExtractedSnapshot {
+  capturedAt: string;
+  invoiceNumber: string;
+  invoiceDate: string;
+  supplierName: string;
+  supplierGstin: string;
+  receiverName: string;
+  receiverGstin: string;
+  taxTreatment: TaxTreatment;
+  additionalCharges: string;
+  discountTotal: string;
+  roundOff: string;
+  aiTaxableTotal: string;
+  aiCgstTotal: string;
+  aiSgstTotal: string;
+  aiIgstTotal: string;
+  aiCessTotal: string;
+  aiInvoiceTotal: string;
+  items: InvoiceLineItem[];
+}
+
+export interface BatchChunkState {
+  chunkIndex: number;
+  pageStart: number;
+  pageEnd: number;
+  status: 'pending' | 'processing' | 'completed' | 'failed';
+  extractedInvoiceCount: number;
+  errorMessage?: string;
+  updatedAt: string;
+}
 
 export type TaxTreatment = 'intra' | 'inter' | 'unknown';
 
@@ -109,6 +182,12 @@ export interface ExtractedInvoice {
   verifiedBy?: string;
   verifiedAt?: string;
   notes?: string;
+  gstr1SupplyType?: Gstr1SupplyType;
+  ecommerceGstin?: string;
+  applicableTaxRatePct?: string;
+  originalExtractedSnapshot?: OriginalExtractedSnapshot;
+  taxDiscrepancyResolution?: TaxDiscrepancyResolution;
+  resolutionHistory?: TaxDiscrepancyResolution[];
   createdAt: string;
   updatedAt: string;
 }
@@ -123,11 +202,14 @@ export interface DocumentBatch {
   storedFilePath: string;
   fileSizeBytes: number;
   pageCount: number;
+  processedPages?: number;
+  processingStage?: string;
   status: 'processing' | 'completed' | 'failed';
   errorMessage?: string;
   modelUsed?: string;
   attemptedModel?: string;
   alternativeModel?: string;
+  chunks?: BatchChunkState[];
   invoiceCount: number;
   uploadedBy: string;
   createdAt: string;
@@ -255,8 +337,165 @@ export interface ReconciliationRun {
   createdAt: string;
 }
 
+export interface Gstr1ThresholdRule {
+  effectiveFrom: string; // YYYY-MM-DD
+  b2clInterstateThreshold: number; // e.g. 250000 before 2024-08-01, 100000 from 2024-08-01
+  notificationRef?: string;
+}
+
+export interface Gstr1ClassificationRules {
+  b2clThresholds: Gstr1ThresholdRule[];
+}
+
 export interface AppSettings {
   companyName: string;
   defaultRoundOffTolerance: string;
   backupRetentionDays: number;
+  gstr1Rules?: Gstr1ClassificationRules;
+}
+
+export interface CreditDebitNoteRecord {
+  id: string;
+  batchId: string;
+  clientId: string;
+  noteType: CreditDebitNoteType;
+  financialYear: string;
+  returnPeriod: string;
+  pageStart: number;
+  pageEnd: number;
+  noteNumber: string;
+  normalizedNoteNo: string;
+  noteDate: string; // YYYY-MM-DD
+  originalInvoiceNumber: string;
+  originalInvoiceDate: string;
+  noteReason: string;
+  supplierName: string;
+  supplierGstin: string;
+  receiverName: string;
+  receiverGstin: string;
+  placeOfSupply: string;
+  supplyClassification: CdnSupplyClassification;
+  taxTreatment: TaxTreatment;
+  reverseCharge: boolean;
+  preGst: boolean;
+  additionalCharges: string;
+  discountTotal: string;
+  roundOff: string;
+  aiTaxableTotal: string;
+  aiCgstTotal: string;
+  aiSgstTotal: string;
+  aiIgstTotal: string;
+  aiCessTotal: string;
+  aiNoteTotal: string;
+  computedTaxableTotal: string;
+  computedCgstTotal: string;
+  computedSgstTotal: string;
+  computedIgstTotal: string;
+  computedCessTotal: string;
+  computedNoteTotal: string;
+  items: InvoiceLineItem[];
+  validationIssues: ValidationIssue[];
+  reviewStatus: ReviewStatus;
+  humanVerified: boolean;
+  verifiedBy?: string;
+  verifiedAt?: string;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Gstr1TemplateSheetMeta {
+  logicalKey: 'b2b' | 'b2cl' | 'b2cs' | 'cdnr' | 'cdnur' | 'hsn' | 'docs';
+  sheetName: string;
+  headerRow: number;
+  headers: string[];
+}
+
+export interface Gstr1TemplateRecord {
+  id: string;
+  filename: string;
+  version: string;
+  storedFilePath: string;
+  fileSizeBytes: number;
+  status: 'active' | 'inactive';
+  validatedSheets: Gstr1TemplateSheetMeta[];
+  validationSummary: {
+    allSheetNames: string[];
+    warnings?: string[];
+  };
+  uploadedBy: string;
+  uploadedAt: string;
+  activatedAt?: string;
+  deactivatedAt?: string;
+}
+
+export interface Gstr1ValidationFinding {
+  recordType: 'invoice' | 'credit_note' | 'debit_note' | 'template';
+  recordId?: string;
+  documentNumber: string;
+  severity: 'error' | 'warning';
+  code: string;
+  message: string;
+}
+
+export interface Gstr1ConversionSummary {
+  totalSourceInvoices: number;
+  totalSourceNotes: number;
+  includedInvoices: number;
+  excludedInvoices: number;
+  includedNotes: number;
+  excludedNotes: number;
+  sheetRowCounts: {
+    b2b: number;
+    b2cl: number;
+    b2cs: number;
+    cdnr: number;
+    cdnur: number;
+    hsn: number;
+    docs: number;
+  };
+  totalTaxableValue: string;
+  totalInvoiceValue: string;
+  totalIgst: string;
+  totalCgst: string;
+  totalSgst: string;
+  totalCess: string;
+  blockingErrors: Gstr1ValidationFinding[];
+  warnings: Gstr1ValidationFinding[];
+  canExport: boolean;
+}
+
+export interface Gstr1ExportRecord {
+  id: string;
+  clientId: string;
+  financialYear: string;
+  returnPeriod: string;
+  templateId: string;
+  templateVersion: string;
+  filename: string;
+  storedFilePath: string;
+  summary: Gstr1ConversionSummary;
+  generatedBy: string;
+  createdAt: string;
+}
+
+export interface ExtractionJobStatus {
+  jobId: string;
+  clientId: string;
+  category: DocumentCategory;
+  filename: string;
+  status: 'uploading' | 'reading_pdf' | 'extracting' | 'validating' | 'saving' | 'completed' | 'failed';
+  stage: string;
+  completedPages: number;
+  totalPages: number;
+  currentPageRange?: string;
+  totalChunks?: number;
+  completedChunks?: number;
+  pendingChunks?: number;
+  failedChunks?: number;
+  chunks?: BatchChunkState[];
+  batchId?: string;
+  extractedCount?: number;
+  error?: string;
+  updatedAt: string;
 }

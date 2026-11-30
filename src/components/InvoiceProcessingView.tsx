@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -7,22 +7,63 @@ import {
   Eye,
   FileSpreadsheet,
   FileText,
+  Loader2,
   RotateCw,
   Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
-import { apiFetch, apiFetchBlob, triggerBlobDownload } from '../lib/api.ts';
-import type {
-  BusyExportRecord,
-  ClientRecord,
-  DocumentBatch,
-  DocumentCategory,
-  ExtractedInvoice,
-  ReviewStatus,
+import {
+  apiFetch,
+  apiFetchBlob,
+  apiUploadWithProgress,
+  triggerBlobDownload,
+  type UploadProgressInfo,
+} from '../lib/api.ts';
+import {
+  MAX_PDF_UPLOAD_BYTES,
+  MAX_PDF_UPLOAD_MB,
+  type BusyExportRecord,
+  type ClientRecord,
+  type CreditDebitNoteRecord,
+  type DocumentBatch,
+  type DocumentCategory,
+  type ExtractedInvoice,
+  type ExtractionJobStatus,
+  type Gstr1ExportRecord,
+  type ReviewStatus,
 } from '../shared/types.ts';
+import { Gstr1ExportModal } from './Gstr1ExportModal.tsx';
 import { InvoiceEditorModal } from './InvoiceEditorModal.tsx';
+import { NoteEditorModal } from './NoteEditorModal.tsx';
 import { ReviewStatusBadge } from './StatusBadge.tsx';
+
+function formatMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/**
+ * Reads only the first 1024 bytes of a File via Blob.slice() to verify the `%PDF-` signature
+ * without loading a 50 MB document into browser memory.
+ */
+async function validateClientPdfFile(file: File): Promise<string | null> {
+  if (file.size === 0) {
+    return 'Selected file is empty.';
+  }
+  if (file.size > MAX_PDF_UPLOAD_BYTES) {
+    return `Selected file is ${formatMb(file.size)}. Maximum permitted PDF upload size is ${MAX_PDF_UPLOAD_MB} MB.`;
+  }
+  try {
+    const headerSlice = await file.slice(0, 1024).arrayBuffer();
+    const headerText = new TextDecoder('latin1').decode(headerSlice);
+    if (!headerText.includes('%PDF-')) {
+      return 'Selected file is not a valid PDF document (missing %PDF- file header).';
+    }
+  } catch {
+    return 'Unable to inspect the selected PDF header.';
+  }
+  return null;
+}
 
 interface InvoiceProcessingViewProps {
   token: string;
@@ -38,6 +79,19 @@ const PERIOD_OPTIONS = [
   '10/2026', '11/2026', '12/2026', '01/2027', '02/2027', '03/2027',
 ];
 
+function categoryDisplayLabel(cat: DocumentCategory): string {
+  switch (cat) {
+    case 'sales':
+      return 'Sales Invoice';
+    case 'purchase':
+      return 'Purchase Invoice';
+    case 'credit_note':
+      return 'Credit Note';
+    case 'debit_note':
+      return 'Debit Note';
+  }
+}
+
 export function InvoiceProcessingView({
   token,
   clients,
@@ -51,22 +105,37 @@ export function InvoiceProcessingView({
   const [fy, setFy] = useState(activeClient?.defaultFinancialYear || '2026-27');
   const [period, setPeriod] = useState(activeClient?.defaultReturnPeriod || '05/2026');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [batches, setBatches] = useState<DocumentBatch[]>([]);
   const [invoices, setInvoices] = useState<ExtractedInvoice[]>([]);
+  const [notes, setNotes] = useState<CreditDebitNoteRecord[]>([]);
   const [exportsList, setExportsList] = useState<BusyExportRecord[]>([]);
+  const [gstr1Exports, setGstr1Exports] = useState<Gstr1ExportRecord[]>([]);
+
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgressInfo | null>(null);
   const [retryingBatchId, setRetryingBatchId] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [bulkVerifying, setBulkVerifying] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+
+  // Live PDF extraction progress state
+  const [activeJob, setActiveJob] = useState<ExtractionJobStatus | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
 
   const [selectedBatchId, setSelectedBatchId] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | ReviewStatus>('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [editingInvoice, setEditingInvoice] = useState<ExtractedInvoice | null>(null);
+  const [editingNote, setEditingNote] = useState<CreditDebitNoteRecord | null>(null);
+  const [showGstr1Modal, setShowGstr1Modal] = useState(false);
   const [includeNeedsReviewOnExport, setIncludeNeedsReviewOnExport] = useState(false);
+
+  const isNoteTab = category === 'credit_note' || category === 'debit_note';
+  const expectedNoteType = category === 'debit_note' ? 'Debit Note' : 'Credit Note';
 
   useEffect(() => {
     if (activeClient) {
@@ -75,24 +144,88 @@ export function InvoiceProcessingView({
     }
   }, [activeClient?.id]);
 
+  const stopJobPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => stopJobPolling();
+  }, [stopJobPolling]);
+
+  const startJobPolling = useCallback(
+    (clientId: string, jobId: string, filename: string, cat: DocumentCategory) => {
+      stopJobPolling();
+      setActiveJob({
+        jobId,
+        clientId,
+        category: cat,
+        filename,
+        status: 'uploading',
+        stage: 'Uploading PDF & initializing extraction...',
+        completedPages: 0,
+        totalPages: 0,
+        updatedAt: new Date().toISOString(),
+      });
+
+      pollTimerRef.current = window.setInterval(async () => {
+        try {
+          const res = await apiFetch<{ job: ExtractionJobStatus }>(
+            `/api/clients/${clientId}/extraction-jobs/${jobId}`,
+            token
+          );
+          setActiveJob(res.job);
+          if (res.job.status === 'completed' || res.job.status === 'failed') {
+            stopJobPolling();
+          }
+        } catch {
+          // Job may not yet be registered on server in first few ms; keep polling
+        }
+      }, 900);
+    },
+    [stopJobPolling, token]
+  );
+
   const loadWorkspaceData = useCallback(async () => {
     if (!activeClientId) return;
     setLoading(true);
     setError('');
     try {
-      const [bRes, iRes, eRes] = await Promise.all([
+      const [bRes, gRes] = await Promise.all([
         apiFetch<{ batches: DocumentBatch[] }>(`/api/clients/${activeClientId}/batches`, token),
-        apiFetch<{ invoices: ExtractedInvoice[] }>(
-          `/api/clients/${activeClientId}/invoices?category=${category}`,
+        apiFetch<{ exports: Gstr1ExportRecord[] }>(
+          `/api/clients/${activeClientId}/gstr1/exports`,
           token
         ),
-        apiFetch<{ exports: BusyExportRecord[] }>(`/api/clients/${activeClientId}/exports`, token),
       ]);
       setBatches(bRes.batches.filter((b) => b.category === category));
-      setInvoices(iRes.invoices);
-      setExportsList(eRes.exports.filter((e) => e.category === category));
+      setGstr1Exports(gRes.exports);
+
+      if (category === 'sales' || category === 'purchase') {
+        const [iRes, eRes] = await Promise.all([
+          apiFetch<{ invoices: ExtractedInvoice[] }>(
+            `/api/clients/${activeClientId}/invoices?category=${category}`,
+            token
+          ),
+          apiFetch<{ exports: BusyExportRecord[] }>(
+            `/api/clients/${activeClientId}/exports`,
+            token
+          ),
+        ]);
+        setInvoices(iRes.invoices);
+        setExportsList(eRes.exports.filter((e) => e.category === category));
+      } else {
+        const nType = category === 'debit_note' ? 'Debit Note' : 'Credit Note';
+        const nRes = await apiFetch<{ notes: CreditDebitNoteRecord[] }>(
+          `/api/clients/${activeClientId}/notes?noteType=${encodeURIComponent(nType)}`,
+          token
+        );
+        setNotes(nRes.notes);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load client invoices.');
+      setError(err instanceof Error ? err.message : 'Failed to load client records.');
     } finally {
       setLoading(false);
     }
@@ -100,36 +233,152 @@ export function InvoiceProcessingView({
 
   useEffect(() => {
     setSelectedBatchId('all');
+    setSelectedFile(null);
+    if (fileInputRef.current) fileInputRef.current.value = '';
     loadWorkspaceData();
   }, [loadWorkspaceData]);
 
+  async function handleSelectPdfFile(file: File | null) {
+    setError('');
+    if (!file) {
+      setSelectedFile(null);
+      return;
+    }
+    const validationError = await validateClientPdfFile(file);
+    if (validationError) {
+      setSelectedFile(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      setError(validationError);
+      return;
+    }
+    setSelectedFile(file);
+  }
+
   async function handleUploadPdf(e: FormEvent) {
     e.preventDefault();
-    if (!activeClientId || !selectedFile) return;
+    if (!activeClientId || !selectedFile || uploading || retryingBatchId) return;
     setError('');
     setNotice('');
+
+    const validationError = await validateClientPdfFile(selectedFile);
+    if (validationError) {
+      setError(validationError);
+      return;
+    }
+
     setUploading(true);
+    setUploadProgress({ loaded: 0, total: selectedFile.size, lengthComputable: true });
+
+    const jobId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `job-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    startJobPolling(activeClientId, jobId, selectedFile.name, category);
+
     try {
       const form = new FormData();
       form.append('file', selectedFile);
       form.append('category', category);
       form.append('financialYear', fy);
       form.append('returnPeriod', period);
+      form.append('jobId', jobId);
 
-      const res = await apiFetch<{
-        batch: DocumentBatch;
-        invoices: ExtractedInvoice[];
-        warnings?: string[];
-      }>(`/api/clients/${activeClientId}/batches/upload`, token, { method: 'POST', body: form });
-      setSelectedFile(null);
-      const warnSuffix =
-        res.warnings && res.warnings.length > 0 ? ` (${res.warnings.join(' ')})` : '';
-      setNotice(
-        `Extracted ${res.invoices.length} invoice(s) across ${res.batch.pageCount} page(s) from ${res.batch.originalFilename}. Review and verify before BUSY Excel export.${warnSuffix}`
-      );
+      const handleProgress = (info: UploadProgressInfo) => {
+        setUploadProgress(info);
+      };
+
+      if (isNoteTab) {
+        const res = await apiUploadWithProgress<{
+          batch: DocumentBatch;
+          notes: CreditDebitNoteRecord[];
+          warnings?: string[];
+        }>(`/api/clients/${activeClientId}/notes/upload`, token, form, handleProgress);
+
+        stopJobPolling();
+        setUploadProgress(null);
+        setActiveJob({
+          jobId,
+          clientId: activeClientId,
+          category,
+          filename: res.batch.originalFilename,
+          status: 'completed',
+          stage: `Completed — ${res.notes.length} ${expectedNoteType}(s) extracted across ${res.batch.pageCount} page(s).`,
+          completedPages: res.batch.pageCount,
+          totalPages: res.batch.pageCount,
+          batchId: res.batch.id,
+          extractedCount: res.notes.length,
+          updatedAt: new Date().toISOString(),
+        });
+        setSelectedFile(null);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+        const warnSuffix =
+          res.warnings && res.warnings.length > 0 ? ` (${res.warnings.join(' ')})` : '';
+        setNotice(
+          `Extracted ${res.notes.length} ${expectedNoteType}(s) across ${res.batch.pageCount} page(s) from ${res.batch.originalFilename}. Review and verify before GSTR-1 export.${warnSuffix}`
+        );
+      } else {
+        const res = await apiUploadWithProgress<{
+          batch: DocumentBatch;
+          invoices: ExtractedInvoice[];
+          warnings?: string[];
+        }>(`/api/clients/${activeClientId}/batches/upload`, token, form, handleProgress);
+
+        stopJobPolling();
+        setUploadProgress(null);
+        const batchChunks = res.batch.chunks;
+        setActiveJob({
+          jobId,
+          clientId: activeClientId,
+          category,
+          filename: res.batch.originalFilename,
+          status: 'completed',
+          stage: `Completed — ${res.invoices.length} invoice(s) extracted across ${res.batch.pageCount} page(s).`,
+          completedPages: res.batch.pageCount,
+          totalPages: res.batch.pageCount,
+          totalChunks: batchChunks?.length,
+          completedChunks: batchChunks?.filter((c) => c.status === 'completed').length,
+          pendingChunks: 0,
+          failedChunks: 0,
+          chunks: batchChunks,
+          batchId: res.batch.id,
+          extractedCount: res.invoices.length,
+          updatedAt: new Date().toISOString(),
+        });
+        setSelectedFile(null);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+        const warnSuffix =
+          res.warnings && res.warnings.length > 0 ? ` (${res.warnings.join(' ')})` : '';
+        setNotice(
+          `Extracted ${res.invoices.length} invoice(s) across ${res.batch.pageCount} page(s) from ${res.batch.originalFilename}. Review and verify before BUSY or GSTR-1 export.${warnSuffix}`
+        );
+      }
       await loadWorkspaceData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'PDF upload & extraction failed.');
+      stopJobPolling();
+      setUploadProgress(null);
+      const msg = err instanceof Error ? err.message : 'PDF upload & extraction failed.';
+      // Pull final backend job state (including real completed/failed chunk counts) if available
+      try {
+        const finalJob = await apiFetch<{ job: ExtractionJobStatus }>(
+          `/api/clients/${activeClientId}/extraction-jobs/${jobId}`,
+          token
+        );
+        setActiveJob({ ...finalJob.job, status: 'failed', error: msg });
+      } catch {
+        setActiveJob((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'failed',
+                stage: 'Extraction failed — uploaded PDF and completed chunks preserved for retry.',
+                error: msg,
+                updatedAt: new Date().toISOString(),
+              }
+            : null
+        );
+      }
+      setError(msg);
       await loadWorkspaceData();
     } finally {
       setUploading(false);
@@ -137,10 +386,16 @@ export function InvoiceProcessingView({
   }
 
   async function handleProcessSamplePdf() {
-    if (!activeClientId) return;
+    if (!activeClientId || isNoteTab || uploading || retryingBatchId) return;
     setError('');
     setNotice('');
     setUploading(true);
+
+    const jobId = `sample-${Date.now()}`;
+    const sampleFilename =
+      category === 'sales' ? 'Sales_Invoices_9826e059.pdf' : 'purchase_invoices_18fe5850.pdf';
+    startJobPolling(activeClientId, jobId, sampleFilename, category);
+
     try {
       const samplePeriod = category === 'sales' ? '05/2026' : '10/2026';
       const res = await apiFetch<{
@@ -153,7 +408,22 @@ export function InvoiceProcessingView({
           category,
           financialYear: fy,
           returnPeriod: samplePeriod,
+          jobId,
         }),
+      });
+      stopJobPolling();
+      setActiveJob({
+        jobId,
+        clientId: activeClientId,
+        category,
+        filename: res.batch.originalFilename,
+        status: 'completed',
+        stage: `Completed — ${res.invoices.length} invoice(s) extracted across ${res.batch.pageCount} page(s).`,
+        completedPages: res.batch.pageCount,
+        totalPages: res.batch.pageCount,
+        batchId: res.batch.id,
+        extractedCount: res.invoices.length,
+        updatedAt: new Date().toISOString(),
       });
       setPeriod(samplePeriod);
       const warnSuffix =
@@ -163,7 +433,12 @@ export function InvoiceProcessingView({
       );
       await loadWorkspaceData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to process sample PDF.');
+      stopJobPolling();
+      const msg = err instanceof Error ? err.message : 'Failed to process sample PDF.';
+      setActiveJob((prev) =>
+        prev ? { ...prev, status: 'failed', stage: 'Extraction failed.', error: msg } : null
+      );
+      setError(msg);
       await loadWorkspaceData();
     } finally {
       setUploading(false);
@@ -171,26 +446,100 @@ export function InvoiceProcessingView({
   }
 
   async function handleRetryBatch(batch: DocumentBatch) {
-    if (!activeClientId || retryingBatchId) return;
+    if (!activeClientId || retryingBatchId || uploading) return;
     setError('');
     setNotice('');
     setRetryingBatchId(batch.id);
+
+    const jobId = `retry-${batch.id}-${Date.now()}`;
+    startJobPolling(activeClientId, jobId, batch.originalFilename, batch.category);
+
     try {
-      const res = await apiFetch<{
-        batch: DocumentBatch;
-        invoices: ExtractedInvoice[];
-        warnings?: string[];
-      }>(`/api/clients/${activeClientId}/batches/${batch.id}/retry`, token, {
-        method: 'POST',
-      });
-      const warnSuffix =
-        res.warnings && res.warnings.length > 0 ? ` (${res.warnings.join(' ')})` : '';
-      setNotice(
-        `Retry succeeded for ${res.batch.originalFilename}: extracted ${res.invoices.length} invoice(s) across ${res.batch.pageCount} page(s). Review and verify before BUSY Excel export.${warnSuffix}`
-      );
+      if (batch.category === 'credit_note' || batch.category === 'debit_note') {
+        const res = await apiFetch<{
+          batch: DocumentBatch;
+          notes: CreditDebitNoteRecord[];
+          warnings?: string[];
+        }>(`/api/clients/${activeClientId}/notes/batches/${batch.id}/retry`, token, {
+          method: 'POST',
+          body: JSON.stringify({ jobId }),
+        });
+        stopJobPolling();
+        setActiveJob({
+          jobId,
+          clientId: activeClientId,
+          category: batch.category,
+          filename: res.batch.originalFilename,
+          status: 'completed',
+          stage: `Retry completed — ${res.notes.length} note(s) extracted across ${res.batch.pageCount} page(s).`,
+          completedPages: res.batch.pageCount,
+          totalPages: res.batch.pageCount,
+          batchId: res.batch.id,
+          extractedCount: res.notes.length,
+          updatedAt: new Date().toISOString(),
+        });
+        setNotice(
+          `Retry succeeded for ${res.batch.originalFilename}: extracted ${res.notes.length} note(s) across ${res.batch.pageCount} page(s).`
+        );
+      } else {
+        const res = await apiFetch<{
+          batch: DocumentBatch;
+          invoices: ExtractedInvoice[];
+          warnings?: string[];
+        }>(`/api/clients/${activeClientId}/batches/${batch.id}/retry`, token, {
+          method: 'POST',
+          body: JSON.stringify({ jobId }),
+        });
+        stopJobPolling();
+        const retriedChunks = res.batch.chunks || [];
+        setActiveJob({
+          jobId,
+          clientId: activeClientId,
+          category: batch.category,
+          filename: res.batch.originalFilename,
+          status: 'completed',
+          stage: `Retry completed — ${res.invoices.length} invoice(s) extracted across ${res.batch.pageCount} page(s).`,
+          completedPages: res.batch.pageCount,
+          totalPages: res.batch.pageCount,
+          totalChunks: retriedChunks.length || undefined,
+          completedChunks: retriedChunks.filter((c) => c.status === 'completed').length || undefined,
+          pendingChunks: 0,
+          failedChunks: 0,
+          chunks: retriedChunks.length > 0 ? retriedChunks : undefined,
+          batchId: res.batch.id,
+          extractedCount: res.invoices.length,
+          updatedAt: new Date().toISOString(),
+        });
+        const warnSuffix =
+          res.warnings && res.warnings.length > 0 ? ` (${res.warnings.join(' ')})` : '';
+        setNotice(
+          `Retry succeeded for ${res.batch.originalFilename}: extracted ${res.invoices.length} invoice(s) across ${res.batch.pageCount} page(s).${warnSuffix}`
+        );
+      }
       await loadWorkspaceData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Retry extraction failed.');
+      stopJobPolling();
+      const msg = err instanceof Error ? err.message : 'Retry extraction failed.';
+      try {
+        const finalJob = await apiFetch<{ job: ExtractionJobStatus }>(
+          `/api/clients/${activeClientId}/extraction-jobs/${jobId}`,
+          token
+        );
+        setActiveJob({ ...finalJob.job, status: 'failed', error: msg });
+      } catch {
+        setActiveJob((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'failed',
+                stage: 'Retry failed — PDF and completed chunks preserved.',
+                error: msg,
+                updatedAt: new Date().toISOString(),
+              }
+            : null
+        );
+      }
+      setError(msg);
       await loadWorkspaceData();
     } finally {
       setRetryingBatchId(null);
@@ -198,25 +547,40 @@ export function InvoiceProcessingView({
   }
 
   async function handleBulkVerifyClean() {
-    if (!activeClientId) return;
+    if (!activeClientId || bulkVerifying) return;
     setError('');
     setNotice('');
+    setBulkVerifying(true);
     try {
-      const res = await apiFetch<{ verifiedCount: number }>(
-        `/api/clients/${activeClientId}/invoices/verify-clean`,
-        token,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            category,
-            batchId: selectedBatchId === 'all' ? undefined : selectedBatchId,
-          }),
-        }
-      );
-      setNotice(`Marked ${res.verifiedCount} math-valid invoice(s) as Verified.`);
+      if (isNoteTab) {
+        const res = await apiFetch<{ verifiedCount: number }>(
+          `/api/clients/${activeClientId}/notes/verify-clean`,
+          token,
+          {
+            method: 'POST',
+            body: JSON.stringify({ noteType: expectedNoteType }),
+          }
+        );
+        setNotice(`Marked ${res.verifiedCount} math-valid ${expectedNoteType}(s) as Verified.`);
+      } else {
+        const res = await apiFetch<{ verifiedCount: number }>(
+          `/api/clients/${activeClientId}/invoices/verify-clean`,
+          token,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              category,
+              batchId: selectedBatchId === 'all' ? undefined : selectedBatchId,
+            }),
+          }
+        );
+        setNotice(`Marked ${res.verifiedCount} math-valid invoice(s) as Verified.`);
+      }
       await loadWorkspaceData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Bulk verification failed.');
+    } finally {
+      setBulkVerifying(false);
     }
   }
 
@@ -233,8 +597,21 @@ export function InvoiceProcessingView({
     }
   }
 
-  async function handleGenerateBusyExcel() {
+  async function handleDeleteNote(note: CreditDebitNoteRecord) {
     if (!activeClientId) return;
+    if (!window.confirm(`Remove ${note.noteType} ${note.noteNumber || note.id}?`)) return;
+    try {
+      await apiFetch(`/api/clients/${activeClientId}/notes/${note.id}`, token, {
+        method: 'DELETE',
+      });
+      await loadWorkspaceData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete note.');
+    }
+  }
+
+  async function handleGenerateBusyExcel() {
+    if (!activeClientId || isNoteTab || exporting) return;
     setError('');
     setNotice('');
     setExporting(true);
@@ -280,6 +657,19 @@ export function InvoiceProcessingView({
     }
   }
 
+  async function handleDownloadGstr1Export(exp: Gstr1ExportRecord) {
+    if (!activeClientId) return;
+    try {
+      const blob = await apiFetchBlob(
+        `/api/clients/${activeClientId}/gstr1/exports/${exp.id}/download`,
+        token
+      );
+      triggerBlobDownload(blob, exp.filename);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Download failed.');
+    }
+  }
+
   async function handleViewBatchPdf(batch: DocumentBatch) {
     if (!activeClientId) return;
     try {
@@ -302,7 +692,7 @@ export function InvoiceProcessingView({
           No Clients Available
         </h2>
         <p className="text-sm text-slate-600 mt-1">
-          Create or assign a client first before uploading Sales or Purchase PDFs.
+          Create or assign a client first before uploading Sales, Purchase, or Credit/Debit Note PDFs.
         </p>
         <button
           onClick={onNavigateClients}
@@ -330,28 +720,61 @@ export function InvoiceProcessingView({
     return true;
   });
 
-  const batchScopedInvoices = invoices.filter(
-    (i) => selectedBatchId === 'all' || i.batchId === selectedBatchId
+  const filteredNotes = notes.filter((n) => {
+    if (selectedBatchId !== 'all' && n.batchId !== selectedBatchId) return false;
+    if (statusFilter !== 'all' && n.reviewStatus !== statusFilter) return false;
+    if (searchTerm.trim()) {
+      const q = searchTerm.toLowerCase();
+      const hit =
+        n.noteNumber.toLowerCase().includes(q) ||
+        n.originalInvoiceNumber.toLowerCase().includes(q) ||
+        n.receiverName.toLowerCase().includes(q) ||
+        n.receiverGstin.toLowerCase().includes(q);
+      if (!hit) return false;
+    }
+    return true;
+  });
+
+  const batchScopedItems = isNoteTab
+    ? notes.filter((n) => selectedBatchId === 'all' || n.batchId === selectedBatchId)
+    : invoices.filter((i) => selectedBatchId === 'all' || i.batchId === selectedBatchId);
+
+  const errorCount = batchScopedItems.filter((i) => i.reviewStatus === 'Error').length;
+  const onHoldCount = batchScopedItems.filter((i) => i.reviewStatus === 'On Hold').length;
+  const needsReviewCount = batchScopedItems.filter((i) => i.reviewStatus === 'Needs Review').length;
+  const verifiedCount = batchScopedItems.filter((i) => i.reviewStatus === 'Verified').length;
+
+  const isExtractingNow = uploading || Boolean(retryingBatchId);
+  const uploadPct =
+    uploadProgress && uploadProgress.lengthComputable && uploadProgress.total > 0
+      ? Math.min(100, Math.round((uploadProgress.loaded / uploadProgress.total) * 100))
+      : null;
+  const isStillUploadingBytes = Boolean(
+    uploading && uploadProgress && uploadPct !== null && uploadPct < 100
   );
-  const errorCount = batchScopedInvoices.filter((i) => i.reviewStatus === 'Error').length;
-  const needsReviewCount = batchScopedInvoices.filter((i) => i.reviewStatus === 'Needs Review').length;
-  const verifiedCount = batchScopedInvoices.filter((i) => i.reviewStatus === 'Verified').length;
+  const pageProgressPct =
+    activeJob && activeJob.totalPages > 0
+      ? Math.min(100, Math.round((activeJob.completedPages / activeJob.totalPages) * 100))
+      : activeJob?.status === 'completed'
+        ? 100
+        : null;
 
   return (
     <div className="space-y-6">
-      {/* Header + Client Selector */}
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+      {/* Header + Client Selector + GSTR-1 Action */}
+      <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl font-bold text-[#0F2544]">
-            Invoice Processing &amp; BUSY Export
+            Invoice Processing, BUSY &amp; GSTR-1 Preparation
           </h1>
           <p className="text-sm text-slate-600 mt-0.5">
-            Upload scanned Sales or Purchase PDFs, validate GST math deterministically, and export
-            BUSY-compatible Excel files.
+            Upload scanned Sales, Purchase, Credit Note, or Debit Note PDFs, validate GST math,
+            export BUSY registers, or convert verified outward supplies into the official GSTR-1
+            Excel template.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <select
             value={activeClientId || ''}
             onChange={(e) => onSelectClient(e.target.value)}
@@ -364,32 +787,185 @@ export function InvoiceProcessingView({
             ))}
           </select>
 
-          <div className="inline-flex rounded border border-slate-300 bg-slate-100 p-0.5">
+          {activeClient && (
             <button
               type="button"
-              onClick={() => setCategory('sales')}
-              className={`px-3.5 py-1.5 text-xs font-semibold rounded transition-colors cursor-pointer whitespace-nowrap ${
-                category === 'sales'
-                  ? 'bg-[#0F2544] text-white'
-                  : 'text-slate-700 hover:text-[#0F2544]'
-              }`}
+              onClick={() => setShowGstr1Modal(true)}
+              className="inline-flex items-center gap-1.5 rounded bg-[#0F2544] hover:bg-[#1a3a68] text-white text-xs font-semibold px-3.5 py-2.5 cursor-pointer whitespace-nowrap"
             >
-              Sales Invoices
+              <FileSpreadsheet className="h-4 w-4 text-[#F97316]" />
+              Convert to GSTR-1 Excel
             </button>
-            <button
-              type="button"
-              onClick={() => setCategory('purchase')}
-              className={`px-3.5 py-1.5 text-xs font-semibold rounded transition-colors cursor-pointer whitespace-nowrap ${
-                category === 'purchase'
-                  ? 'bg-[#0F2544] text-white'
-                  : 'text-slate-700 hover:text-[#0F2544]'
-              }`}
-            >
-              Purchase Invoices
-            </button>
-          </div>
+          )}
         </div>
       </div>
+
+      {/* Category Switcher (Sales / Purchase / Credit Notes / Debit Notes) */}
+      <div className="inline-flex flex-wrap rounded border border-slate-300 bg-slate-100 p-0.5 gap-0.5">
+        {(
+          [
+            { key: 'sales', label: 'Sales Invoices' },
+            { key: 'purchase', label: 'Purchase Invoices' },
+            { key: 'credit_note', label: 'Credit Notes (CN)' },
+            { key: 'debit_note', label: 'Debit Notes (DN)' },
+          ] as Array<{ key: DocumentCategory; label: string }>
+        ).map((tab) => (
+          <button
+            key={tab.key}
+            type="button"
+            disabled={isExtractingNow}
+            onClick={() => setCategory(tab.key)}
+            className={`px-3.5 py-1.5 text-xs font-semibold rounded transition-colors cursor-pointer whitespace-nowrap disabled:opacity-60 ${
+              category === tab.key
+                ? 'bg-[#0F2544] text-white'
+                : 'text-slate-700 hover:text-[#0F2544]'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Live PDF Upload & Chunk Extraction Progress Loader (Real Backend States Only) */}
+      {activeJob && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`rounded border p-4 space-y-2.5 ${
+            activeJob.status === 'failed'
+              ? 'border-red-200 bg-red-50'
+              : activeJob.status === 'completed'
+                ? 'border-emerald-200 bg-emerald-50'
+                : 'border-blue-200 bg-blue-50/80'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              {activeJob.status === 'failed' ? (
+                <AlertCircle className="h-5 w-5 text-red-700 shrink-0" />
+              ) : activeJob.status === 'completed' ? (
+                <CheckCircle2 className="h-5 w-5 text-emerald-700 shrink-0" />
+              ) : (
+                <Loader2 className="h-5 w-5 text-[#0F2544] animate-spin shrink-0" />
+              )}
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-[#0F2544] truncate">
+                  {activeJob.status === 'completed'
+                    ? `PDF Extraction Completed — ${activeJob.filename}`
+                    : activeJob.status === 'failed'
+                      ? `PDF Extraction Failed — ${activeJob.filename}`
+                      : isStillUploadingBytes
+                        ? `Uploading ${categoryDisplayLabel(activeJob.category)} PDF — ${activeJob.filename}`
+                        : `Processing ${categoryDisplayLabel(activeJob.category)} PDF — ${activeJob.filename}`}
+                </div>
+                <div className="text-xs text-slate-700">
+                  {isStillUploadingBytes && uploadProgress
+                    ? `Uploading file: ${formatMb(uploadProgress.loaded)} / ${formatMb(uploadProgress.total)} (${uploadPct}%)`
+                    : activeJob.stage}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-3 shrink-0">
+              {isStillUploadingBytes && uploadPct !== null ? (
+                <span className="font-mono text-xs font-semibold text-[#0F2544] tabular-nums">
+                  {uploadPct}% uploaded
+                </span>
+              ) : activeJob.totalPages > 0 ? (
+                <span className="font-mono text-xs font-semibold text-[#0F2544] tabular-nums">
+                  {activeJob.completedPages} / {activeJob.totalPages} pages
+                </span>
+              ) : null}
+              {(activeJob.status === 'completed' || activeJob.status === 'failed') && (
+                <button
+                  type="button"
+                  onClick={() => setActiveJob(null)}
+                  className="text-xs text-slate-500 hover:text-slate-800 underline cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Real Progress Bar (no fake percentages) */}
+          {activeJob.status !== 'failed' && (
+            <div className="w-full h-2 rounded-full bg-white/80 overflow-hidden border border-slate-200">
+              {isStillUploadingBytes && uploadPct !== null ? (
+                <div
+                  className="h-full bg-[#0F2544] transition-all duration-200"
+                  style={{ width: `${uploadPct}%` }}
+                />
+              ) : pageProgressPct !== null ? (
+                <div
+                  className={`h-full transition-all duration-300 ${
+                    activeJob.status === 'completed' ? 'bg-emerald-600' : 'bg-[#EA580C]'
+                  }`}
+                  style={{ width: `${pageProgressPct}%` }}
+                />
+              ) : (
+                <div className="h-full w-1/3 bg-[#EA580C]/80 animate-pulse" />
+              )}
+            </div>
+          )}
+
+          {/* Real Chunk Status Summary (Completed / Pending / Failed) */}
+          {activeJob.totalChunks !== undefined && activeJob.totalChunks > 0 && (
+            <div className="space-y-1.5 pt-1">
+              <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono tabular-nums">
+                <span className="text-emerald-700 font-semibold">
+                  Completed Chunks: {activeJob.completedChunks ?? 0}/{activeJob.totalChunks}
+                </span>
+                <span className="text-slate-600">
+                  Pending: {activeJob.pendingChunks ?? 0}
+                </span>
+                <span
+                  className={
+                    (activeJob.failedChunks ?? 0) > 0
+                      ? 'text-red-700 font-semibold'
+                      : 'text-slate-500'
+                  }
+                >
+                  Failed: {activeJob.failedChunks ?? 0}
+                </span>
+                {activeJob.currentPageRange && activeJob.status === 'extracting' && (
+                  <span className="text-[#0F2544] font-semibold">
+                    Active Range: Pages {activeJob.currentPageRange}
+                  </span>
+                )}
+              </div>
+              {activeJob.chunks && activeJob.chunks.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {activeJob.chunks.map((c) => (
+                    <span
+                      key={c.chunkIndex}
+                      title={
+                        c.errorMessage
+                          ? `Pages ${c.pageStart}–${c.pageEnd}: ${c.errorMessage}`
+                          : `Pages ${c.pageStart}–${c.pageEnd}: ${c.status}`
+                      }
+                      className={`rounded border px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
+                        c.status === 'completed'
+                          ? 'border-emerald-200 bg-emerald-100 text-emerald-800'
+                          : c.status === 'failed'
+                            ? 'border-red-300 bg-red-100 text-red-800 font-semibold'
+                            : c.status === 'processing'
+                              ? 'border-orange-300 bg-orange-100 text-[#0F2544] font-semibold'
+                              : 'border-slate-200 bg-white text-slate-500'
+                      }`}
+                    >
+                      Pg {c.pageStart}–{c.pageEnd}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeJob.status === 'failed' && activeJob.error && (
+            <div className="text-xs text-red-700">{activeJob.error}</div>
+          )}
+        </div>
+      )}
 
       {error && (
         <div className="rounded border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 flex items-start gap-2">
@@ -407,38 +983,64 @@ export function InvoiceProcessingView({
       {/* Upload PDF Form */}
       <div className="rounded border border-slate-200 bg-white p-5">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-4">
-          <h2 className="font-display text-base font-semibold text-[#0F2544]">
-            Upload Combined {category === 'sales' ? 'Sales' : 'Purchase'} PDF
-          </h2>
-          <button
-            type="button"
-            disabled={uploading}
-            onClick={handleProcessSamplePdf}
-            className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-slate-50 hover:bg-slate-100 px-3 py-1.5 text-xs font-medium text-[#0F2544] disabled:opacity-50 cursor-pointer whitespace-nowrap"
-          >
-            <Sparkles className="h-3.5 w-3.5 text-[#EA580C]" />
-            Process Attached {category === 'sales' ? 'Sales' : 'Purchase'} Sample PDF
-          </button>
+          <div>
+            <h2 className="font-display text-base font-semibold text-[#0F2544]">
+              {category === 'sales'
+                ? 'Upload Combined Sales PDF'
+                : category === 'purchase'
+                  ? 'Upload Combined Purchase PDF'
+                  : category === 'credit_note'
+                    ? 'Upload Credit Note PDF'
+                    : 'Upload Debit Note PDF'}
+            </h2>
+            {isNoteTab && (
+              <p className="text-xs text-slate-500 mt-0.5">
+                Stored as separate {expectedNoteType} transaction records (never mixed into normal
+                sales invoices) and mapped to GSTR-1 CDNR / CDNUR worksheets.
+              </p>
+            )}
+          </div>
+          {!isNoteTab && (
+            <button
+              type="button"
+              disabled={isExtractingNow}
+              onClick={handleProcessSamplePdf}
+              className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-slate-50 hover:bg-slate-100 px-3 py-1.5 text-xs font-medium text-[#0F2544] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-[#EA580C]" />
+              Process Attached {category === 'sales' ? 'Sales' : 'Purchase'} Sample PDF
+            </button>
+          )}
         </div>
 
         <form onSubmit={handleUploadPdf} className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
           <div className="md:col-span-5">
             <label className="block text-xs font-medium text-slate-600 mb-1">
-              Scanned PDF Document (.pdf)
+              Scanned {categoryDisplayLabel(category)} PDF (.pdf · max {MAX_PDF_UPLOAD_MB} MB)
             </label>
             <input
+              ref={fileInputRef}
               type="file"
+              disabled={isExtractingNow}
               accept="application/pdf,.pdf"
-              onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
-              className="w-full rounded border border-slate-300 px-3 py-1.5 text-sm file:mr-3 file:rounded file:border-0 file:bg-slate-100 file:px-3 file:py-1 file:text-xs file:font-medium file:text-slate-700"
+              onChange={(e) => {
+                void handleSelectPdfFile(e.target.files?.[0] || null);
+              }}
+              className="w-full rounded border border-slate-300 px-3 py-1.5 text-sm file:mr-3 file:rounded file:border-0 file:bg-slate-100 file:px-3 file:py-1 file:text-xs file:font-medium file:text-slate-700 disabled:opacity-50"
             />
+            {selectedFile && (
+              <div className="text-[11px] text-slate-500 mt-1 font-mono tabular-nums">
+                Selected: {selectedFile.name} ({formatMb(selectedFile.size)})
+              </div>
+            )}
           </div>
           <div className="md:col-span-2">
             <label className="block text-xs font-medium text-slate-600 mb-1">Financial Year</label>
             <select
               value={fy}
+              disabled={isExtractingNow}
               onChange={(e) => setFy(e.target.value)}
-              className="w-full rounded border border-slate-300 bg-white px-3 py-2 text-sm"
+              className="w-full rounded border border-slate-300 bg-white px-3 py-2 text-sm disabled:opacity-50"
             >
               {FY_OPTIONS.map((opt) => (
                 <option key={opt} value={opt}>
@@ -451,8 +1053,9 @@ export function InvoiceProcessingView({
             <label className="block text-xs font-medium text-slate-600 mb-1">Return Period</label>
             <select
               value={period}
+              disabled={isExtractingNow}
               onChange={(e) => setPeriod(e.target.value)}
-              className="w-full rounded border border-slate-300 bg-white px-3 py-2 text-sm font-mono"
+              className="w-full rounded border border-slate-300 bg-white px-3 py-2 text-sm font-mono disabled:opacity-50"
             >
               {PERIOD_OPTIONS.map((opt) => (
                 <option key={opt} value={opt}>
@@ -464,11 +1067,19 @@ export function InvoiceProcessingView({
           <div className="md:col-span-3">
             <button
               type="submit"
-              disabled={!selectedFile || uploading}
+              disabled={!selectedFile || isExtractingNow}
               className="w-full inline-flex items-center justify-center gap-2 rounded bg-[#EA580C] hover:bg-[#C2410C] disabled:opacity-50 text-white text-sm font-medium px-4 py-2 transition-colors cursor-pointer"
             >
-              <Upload className="h-4 w-4" />
-              {uploading ? 'Extracting Invoices...' : 'Extract & Validate PDF'}
+              {uploading ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Upload className="h-4 w-4" />
+              )}
+              {uploading
+                ? `Extracting ${categoryDisplayLabel(category)}s...`
+                : isNoteTab
+                  ? `Extract ${expectedNoteType} PDF`
+                  : 'Extract & Validate PDF'}
             </button>
           </div>
         </form>
@@ -479,7 +1090,7 @@ export function InvoiceProcessingView({
         <div className="rounded border border-slate-200 bg-white overflow-x-auto">
           <div className="px-5 py-3 border-b border-slate-200 flex items-center justify-between">
             <h2 className="font-display text-sm font-semibold text-[#0F2544]">
-              Uploaded {category === 'sales' ? 'Sales' : 'Purchase'} PDF Batches ({batches.length})
+              Uploaded {categoryDisplayLabel(category)} PDF Batches ({batches.length})
             </h2>
           </div>
           <table className="w-full text-left border-collapse text-xs">
@@ -488,7 +1099,7 @@ export function InvoiceProcessingView({
                 <th className="py-2.5 px-4">File Name</th>
                 <th className="py-2.5 px-4">Period</th>
                 <th className="py-2.5 px-4 text-right">Pages</th>
-                <th className="py-2.5 px-4 text-right">Invoices</th>
+                <th className="py-2.5 px-4 text-right">{isNoteTab ? 'Notes' : 'Invoices'}</th>
                 <th className="py-2.5 px-4">Status</th>
                 <th className="py-2.5 px-4 text-right">Actions</th>
               </tr>
@@ -516,21 +1127,35 @@ export function InvoiceProcessingView({
                         ? 'Extracted'
                         : b.status === 'failed'
                           ? `Failed: ${b.errorMessage || 'Error'}`
-                          : 'Processing'}
+                          : b.processingStage || 'Processing'}
                     </span>
+                    {b.chunks && b.chunks.length > 1 && (
+                      <div className="text-[11px] font-mono text-slate-500 mt-0.5 tabular-nums">
+                        Chunks: {b.chunks.filter((c) => c.status === 'completed').length}/
+                        {b.chunks.length} completed
+                        {b.chunks.some((c) => c.status === 'failed') &&
+                          ` · ${b.chunks.filter((c) => c.status === 'failed').length} failed`}
+                        {b.chunks.some((c) => c.status === 'pending' || c.status === 'processing') &&
+                          ` · ${b.chunks.filter((c) => c.status === 'pending' || c.status === 'processing').length} pending`}
+                      </div>
+                    )}
                   </td>
                   <td className="py-2.5 px-4 text-right space-x-2 whitespace-nowrap">
                     {b.status === 'failed' && (
                       <button
                         type="button"
-                        disabled={retryingBatchId === b.id || uploading}
+                        disabled={isExtractingNow}
                         onClick={() => handleRetryBatch(b)}
                         className="inline-flex items-center gap-1 rounded bg-[#EA580C] hover:bg-[#C2410C] disabled:opacity-50 text-white px-2.5 py-1 text-xs font-medium cursor-pointer"
                       >
                         <RotateCw
                           className={`h-3 w-3 ${retryingBatchId === b.id ? 'animate-spin' : ''}`}
                         />
-                        {retryingBatchId === b.id ? 'Retrying...' : 'Retry'}
+                        {retryingBatchId === b.id
+                          ? 'Retrying...'
+                          : b.chunks?.some((c) => c.status === 'completed')
+                            ? 'Retry Failed Chunks'
+                            : 'Retry'}
                       </button>
                     )}
                     <button
@@ -555,7 +1180,7 @@ export function InvoiceProcessingView({
         </div>
       )}
 
-      {/* Extracted Invoices Review & BUSY Export Bar */}
+      {/* Records Review & Export Bar */}
       <div className="rounded border border-slate-200 bg-white">
         <div className="p-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
@@ -563,15 +1188,21 @@ export function InvoiceProcessingView({
               type="text"
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="Search invoice no, party, GSTIN..."
-              className="rounded border border-slate-300 px-3 py-1.5 text-xs w-56 focus:border-[#0F2544] focus:outline-none"
+              placeholder={
+                isNoteTab
+                  ? 'Search note no, orig invoice, party, GSTIN...'
+                  : 'Search invoice no, party, GSTIN...'
+              }
+              className="rounded border border-slate-300 px-3 py-1.5 text-xs w-60 focus:border-[#0F2544] focus:outline-none"
             />
             <select
               value={selectedBatchId}
               onChange={(e) => setSelectedBatchId(e.target.value)}
               className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
             >
-              <option value="all">All Batches ({invoices.length})</option>
+              <option value="all">
+                All Batches ({isNoteTab ? notes.length : invoices.length})
+              </option>
               {batches.map((b) => (
                 <option key={b.id} value={b.id}>
                   {b.originalFilename} ({b.returnPeriod})
@@ -579,7 +1210,7 @@ export function InvoiceProcessingView({
               ))}
             </select>
             <div className="inline-flex rounded border border-slate-200 bg-slate-50 p-0.5 text-xs">
-              {(['all', 'Verified', 'Needs Review', 'Error'] as const).map((st) => (
+              {(['all', 'Verified', 'Needs Review', 'On Hold', 'Error'] as const).map((st) => (
                 <button
                   key={st}
                   type="button"
@@ -588,7 +1219,7 @@ export function InvoiceProcessingView({
                     statusFilter === st ? 'bg-white text-[#0F2544] shadow-xs' : 'text-slate-600'
                   }`}
                 >
-                  {st === 'all' ? `All (${batchScopedInvoices.length})` : st}
+                  {st === 'all' ? `All (${batchScopedItems.length})` : st}
                 </button>
               ))}
             </div>
@@ -598,37 +1229,54 @@ export function InvoiceProcessingView({
             {needsReviewCount > 0 && (
               <button
                 type="button"
+                disabled={bulkVerifying}
                 onClick={handleBulkVerifyClean}
-                className="rounded border border-[#0F2544] px-3 py-1.5 text-xs font-medium text-[#0F2544] hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 rounded border border-[#0F2544] px-3 py-1.5 text-xs font-medium text-[#0F2544] hover:bg-slate-50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
               >
-                Verify {needsReviewCount} Math-Valid
+                {bulkVerifying && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {bulkVerifying ? 'Verifying...' : `Verify ${needsReviewCount} Math-Valid`}
               </button>
             )}
-            <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={includeNeedsReviewOnExport}
-                onChange={(e) => setIncludeNeedsReviewOnExport(e.target.checked)}
-                className="rounded border-slate-300"
-              />
-              Include "Needs Review"
-            </label>
-            <button
-              type="button"
-              disabled={exporting || batchScopedInvoices.length === 0 || errorCount > 0}
-              onClick={handleGenerateBusyExcel}
-              title={
-                errorCount > 0
-                  ? 'Resolve critical errors before generating BUSY Excel'
-                  : 'Generate BUSY-compatible Excel'
-              }
-              className="inline-flex items-center gap-1.5 rounded bg-[#EA580C] hover:bg-[#C2410C] disabled:opacity-50 text-white text-xs font-medium px-3.5 py-2 cursor-pointer whitespace-nowrap"
-            >
-              <FileSpreadsheet className="h-4 w-4" />
-              {exporting
-                ? 'Generating...'
-                : `Export BUSY ${category === 'sales' ? 'Sales' : 'Purchase'} Excel`}
-            </button>
+            {!isNoteTab && (
+              <>
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeNeedsReviewOnExport}
+                    onChange={(e) => setIncludeNeedsReviewOnExport(e.target.checked)}
+                    className="rounded border-slate-300"
+                  />
+                  Include &quot;Needs Review&quot;
+                </label>
+                <button
+                  type="button"
+                  disabled={
+                    exporting ||
+                    batchScopedItems.length === 0 ||
+                    errorCount > 0 ||
+                    onHoldCount > 0
+                  }
+                  onClick={handleGenerateBusyExcel}
+                  title={
+                    onHoldCount > 0
+                      ? 'Resolve On Hold invoices before generating BUSY Excel'
+                      : errorCount > 0
+                        ? 'Resolve critical errors before generating BUSY Excel'
+                        : 'Generate BUSY-compatible Excel'
+                  }
+                  className="inline-flex items-center gap-1.5 rounded bg-[#EA580C] hover:bg-[#C2410C] disabled:opacity-50 text-white text-xs font-medium px-3.5 py-2 cursor-pointer whitespace-nowrap"
+                >
+                  {exporting ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <FileSpreadsheet className="h-4 w-4" />
+                  )}
+                  {exporting
+                    ? `Generating BUSY ${category === 'sales' ? 'Sales' : 'Purchase'} Excel...`
+                    : `Export BUSY ${category === 'sales' ? 'Sales' : 'Purchase'} Excel`}
+                </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -641,17 +1289,109 @@ export function InvoiceProcessingView({
             Needs Review: <strong className="text-amber-700">{needsReviewCount}</strong>
           </span>
           <span>
-            Errors: <strong className={errorCount > 0 ? 'text-red-700' : 'text-slate-700'}>{errorCount}</strong>
+            On Hold:{' '}
+            <strong className={onHoldCount > 0 ? 'text-slate-900' : 'text-slate-600'}>
+              {onHoldCount}
+            </strong>
           </span>
-          {errorCount > 0 && (
+          <span>
+            Errors:{' '}
+            <strong className={errorCount > 0 ? 'text-red-700' : 'text-slate-700'}>
+              {errorCount}
+            </strong>
+          </span>
+          {(errorCount > 0 || onHoldCount > 0) && (
             <span className="text-red-700 font-medium">
-              Export locked until {errorCount} critical error(s) are corrected.
+              Resolve {errorCount > 0 ? `${errorCount} critical error(s)` : ''}
+              {errorCount > 0 && onHoldCount > 0 ? ' and ' : ''}
+              {onHoldCount > 0 ? `${onHoldCount} held invoice(s)` : ''} before final export.
             </span>
           )}
         </div>
 
         {loading ? (
-          <div className="p-8 text-center text-sm text-slate-500">Loading invoices...</div>
+          <div className="p-8 text-center text-sm text-slate-500">Loading records...</div>
+        ) : isNoteTab ? (
+          filteredNotes.length === 0 ? (
+            <div className="p-10 text-center text-sm text-slate-500">
+              No {expectedNoteType}s found for the current filter. Upload a {expectedNoteType} PDF
+              above to extract records.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 font-semibold">
+                    <th className="py-2.5 px-3">Pg</th>
+                    <th className="py-2.5 px-3">Note No</th>
+                    <th className="py-2.5 px-3">Note Date</th>
+                    <th className="py-2.5 px-3">Orig. Inv Ref</th>
+                    <th className="py-2.5 px-3">Recipient</th>
+                    <th className="py-2.5 px-3">GSTIN</th>
+                    <th className="py-2.5 px-3">POS</th>
+                    <th className="py-2.5 px-3 text-right">Taxable</th>
+                    <th className="py-2.5 px-3 text-right">Note Value</th>
+                    <th className="py-2.5 px-3">Status</th>
+                    <th className="py-2.5 px-3 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredNotes.map((n) => (
+                    <tr key={n.id} className="hover:bg-slate-50">
+                      <td className="py-2.5 px-3 font-mono text-slate-500 tabular-nums">
+                        {n.pageStart}
+                        {n.pageEnd !== n.pageStart ? `-${n.pageEnd}` : ''}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono font-medium text-[#0F2544]">
+                        {n.noteNumber || '—'}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-slate-700 tabular-nums">
+                        {n.noteDate || '—'}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-slate-600">
+                        {n.originalInvoiceNumber || '—'}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-900 max-w-[160px] truncate">
+                        {n.receiverName || '—'}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-slate-700 tabular-nums">
+                        {n.receiverGstin || 'Unregistered'}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-700 max-w-[120px] truncate">
+                        {n.placeOfSupply || '—'}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-right tabular-nums">
+                        {n.computedTaxableTotal}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono font-semibold text-right text-[#0F2544] tabular-nums">
+                        {n.computedNoteTotal}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <ReviewStatusBadge status={n.reviewStatus} />
+                      </td>
+                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => setEditingNote(n)}
+                          className="inline-flex items-center gap-1 text-[#0F2544] hover:text-[#EA580C] font-medium mr-2 cursor-pointer"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" /> Review
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteNote(n)}
+                          className="text-slate-400 hover:text-red-600 cursor-pointer"
+                          title="Delete note"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
         ) : filteredInvoices.length === 0 ? (
           <div className="p-10 text-center text-sm text-slate-500">
             No {category} invoices found for the current filter. Upload a PDF above to extract
@@ -745,8 +1485,66 @@ export function InvoiceProcessingView({
         )}
       </div>
 
-      {/* Export History */}
-      {exportsList.length > 0 && (
+      {/* Generated GSTR-1 Export History */}
+      {gstr1Exports.length > 0 && (
+        <div className="rounded border border-slate-200 bg-white overflow-x-auto">
+          <div className="px-5 py-3 border-b border-slate-200 flex items-center justify-between">
+            <h2 className="font-display text-sm font-semibold text-[#0F2544]">
+              Generated GSTR-1 Workbooks ({gstr1Exports.length})
+            </h2>
+            <span className="text-[11px] text-slate-500">
+              Archived snapshots based on the official template version active at generation time
+            </span>
+          </div>
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                <th className="py-2.5 px-4">Filename</th>
+                <th className="py-2.5 px-4">Period</th>
+                <th className="py-2.5 px-4">Template</th>
+                <th className="py-2.5 px-4 text-right">Invoices / Notes</th>
+                <th className="py-2.5 px-4 text-right">Net Taxable</th>
+                <th className="py-2.5 px-4">Created</th>
+                <th className="py-2.5 px-4 text-right">Download</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {gstr1Exports.map((exp) => (
+                <tr key={exp.id} className="hover:bg-slate-50">
+                  <td className="py-2.5 px-4 font-mono text-slate-900">{exp.filename}</td>
+                  <td className="py-2.5 px-4 font-mono text-slate-600">
+                    {exp.returnPeriod} ({exp.financialYear})
+                  </td>
+                  <td className="py-2.5 px-4 font-mono text-[#0F2544] font-medium">
+                    {exp.templateVersion}
+                  </td>
+                  <td className="py-2.5 px-4 font-mono text-right tabular-nums">
+                    {exp.summary.includedInvoices} inv / {exp.summary.includedNotes} notes
+                  </td>
+                  <td className="py-2.5 px-4 font-mono text-right tabular-nums">
+                    ₹{exp.summary.totalTaxableValue}
+                  </td>
+                  <td className="py-2.5 px-4 font-mono text-slate-500">
+                    {new Date(exp.createdAt).toLocaleString()}
+                  </td>
+                  <td className="py-2.5 px-4 text-right">
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadGstr1Export(exp)}
+                      className="inline-flex items-center gap-1 text-[#EA580C] font-medium hover:underline cursor-pointer"
+                    >
+                      <Download className="h-3.5 w-3.5" /> Download .xlsx
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* BUSY Export History */}
+      {!isNoteTab && exportsList.length > 0 && (
         <div className="rounded border border-slate-200 bg-white overflow-x-auto">
           <div className="px-5 py-3 border-b border-slate-200">
             <h2 className="font-display text-sm font-semibold text-[#0F2544]">
@@ -799,6 +1597,35 @@ export function InvoiceProcessingView({
           onClose={() => setEditingInvoice(null)}
           onSaved={async () => {
             setEditingInvoice(null);
+            await loadWorkspaceData();
+          }}
+        />
+      )}
+
+      {editingNote && (
+        <NoteEditorModal
+          token={token}
+          note={editingNote}
+          onClose={() => setEditingNote(null)}
+          onSaved={async () => {
+            setEditingNote(null);
+            await loadWorkspaceData();
+          }}
+        />
+      )}
+
+      {showGstr1Modal && activeClient && (
+        <Gstr1ExportModal
+          token={token}
+          client={activeClient}
+          defaultFy={fy}
+          defaultPeriod={period}
+          onClose={() => setShowGstr1Modal(false)}
+          onExported={async (record) => {
+            setShowGstr1Modal(false);
+            setNotice(
+              `Generated GSTR-1 Excel (${record.filename}) using official template ${record.templateVersion} with ${record.summary.includedInvoices} verified sales invoice(s) and ${record.summary.includedNotes} verified credit/debit note(s).`
+            );
             await loadWorkspaceData();
           }}
         />

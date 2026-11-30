@@ -1,4 +1,4 @@
-import { AlertCircle, AlertTriangle, CheckCircle2, Copy, FileQuestion, HelpCircle } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle2, Copy, FileQuestion, HelpCircle, PauseCircle } from 'lucide-react';
 import type { ReconciliationStatus, ReviewStatus } from '../shared/types.ts';
 
 export function ReviewStatusBadge({ status }: { status: ReviewStatus }) {
@@ -15,6 +15,14 @@ export function ReviewStatusBadge({ status }: { status: ReviewStatus }) {
       <span className="inline-flex items-center gap-1.5 rounded border border-amber-200 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800 whitespace-nowrap">
         <AlertTriangle className="h-3.5 w-3.5 text-amber-600 shrink-0" />
         Needs Review
+      </span>
+    );
+  }
+  if (status === 'On Hold') {
+    return (
+      <span className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-800 whitespace-nowrap">
+        <PauseCircle className="h-3.5 w-3.5 text-slate-600 shrink-0" />
+        On Hold
       </span>
     );
   }

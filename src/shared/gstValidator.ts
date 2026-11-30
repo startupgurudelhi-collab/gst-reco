@@ -2,10 +2,75 @@ import Decimal from 'decimal.js';
 import type {
   ExtractedInvoice,
   InvoiceLineItem,
+  OriginalExtractedSnapshot,
   ReviewStatus,
+  TaxTotalsSnapshot,
   TaxTreatment,
   ValidationIssue,
 } from './types.ts';
+
+export const TAX_DISCREPANCY_ISSUE_CODES = new Set([
+  'TAXABLE_TOTAL_MISMATCH',
+  'CGST_TOTAL_MISMATCH',
+  'SGST_TOTAL_MISMATCH',
+  'IGST_TOTAL_MISMATCH',
+  'INVOICE_TOTAL_MISMATCH',
+]);
+
+export function hasTaxDiscrepancyIssue(issues: ValidationIssue[]): boolean {
+  return issues.some((i) => TAX_DISCREPANCY_ISSUE_CODES.has(i.code));
+}
+
+export function captureOriginalExtractedSnapshot(
+  invoice: ExtractedInvoice
+): OriginalExtractedSnapshot {
+  if (invoice.originalExtractedSnapshot) {
+    return invoice.originalExtractedSnapshot;
+  }
+  return {
+    capturedAt: invoice.createdAt || new Date().toISOString(),
+    invoiceNumber: invoice.invoiceNumber,
+    invoiceDate: invoice.invoiceDate,
+    supplierName: invoice.supplierName,
+    supplierGstin: invoice.supplierGstin,
+    receiverName: invoice.receiverName,
+    receiverGstin: invoice.receiverGstin,
+    taxTreatment: invoice.taxTreatment,
+    additionalCharges: invoice.additionalCharges,
+    discountTotal: invoice.discountTotal,
+    roundOff: invoice.roundOff,
+    aiTaxableTotal: invoice.aiTaxableTotal,
+    aiCgstTotal: invoice.aiCgstTotal,
+    aiSgstTotal: invoice.aiSgstTotal,
+    aiIgstTotal: invoice.aiIgstTotal,
+    aiCessTotal: invoice.aiCessTotal,
+    aiInvoiceTotal: invoice.aiInvoiceTotal,
+    items: invoice.items.map((it) => ({ ...it })),
+  };
+}
+
+export function buildPrintedTotalsSnapshot(invoice: ExtractedInvoice): TaxTotalsSnapshot {
+  const src = invoice.originalExtractedSnapshot;
+  return {
+    taxable: fmt2(d(src ? src.aiTaxableTotal : invoice.aiTaxableTotal)),
+    cgst: fmt2(d(src ? src.aiCgstTotal : invoice.aiCgstTotal)),
+    sgst: fmt2(d(src ? src.aiSgstTotal : invoice.aiSgstTotal)),
+    igst: fmt2(d(src ? src.aiIgstTotal : invoice.aiIgstTotal)),
+    cess: fmt2(d(src ? src.aiCessTotal : invoice.aiCessTotal)),
+    invoiceTotal: fmt2(d(src ? src.aiInvoiceTotal : invoice.aiInvoiceTotal)),
+  };
+}
+
+export function buildComputedTotalsSnapshot(invoice: ExtractedInvoice): TaxTotalsSnapshot {
+  return {
+    taxable: fmt2(d(invoice.computedTaxableTotal)),
+    cgst: fmt2(d(invoice.computedCgstTotal)),
+    sgst: fmt2(d(invoice.computedSgstTotal)),
+    igst: fmt2(d(invoice.computedIgstTotal)),
+    cess: fmt2(d(invoice.computedCessTotal)),
+    invoiceTotal: fmt2(d(invoice.computedInvoiceTotal)),
+  };
+}
 
 Decimal.set({ precision: 20, rounding: Decimal.ROUND_HALF_UP });
 
@@ -469,47 +534,127 @@ export function recalculateAndValidateInvoice(
     .minus(discountTotal)
     .plus(roundOff);
 
-  // Compare deterministic totals against AI/document-printed totals
+  // Compare deterministic totals against original AI/document-printed totals.
+  // Original extracted totals are never overwritten; explicit reviewer resolutions are audited separately.
   const aiTaxable = d(rawInvoice.aiTaxableTotal);
   const aiCgst = d(rawInvoice.aiCgstTotal);
   const aiSgst = d(rawInvoice.aiSgstTotal);
   const aiIgst = d(rawInvoice.aiIgstTotal);
   const aiInvoiceTotal = d(rawInvoice.aiInvoiceTotal);
 
+  const resolution = rawInvoice.taxDiscrepancyResolution;
+  const isOnHold = resolution?.action === 'keep_on_hold';
+  const resolutionTotalsMatchCurrent = Boolean(
+    resolution?.approvedTotals &&
+      resolution.approvedTotals.taxable === fmt2(computedTaxable) &&
+      resolution.approvedTotals.cgst === fmt2(computedCgst) &&
+      resolution.approvedTotals.sgst === fmt2(computedSgst) &&
+      resolution.approvedTotals.igst === fmt2(computedIgst) &&
+      resolution.approvedTotals.cess === fmt2(computedCess) &&
+      resolution.approvedTotals.invoiceTotal === fmt2(computedGross)
+  );
+  const acceptComputedTaxValid = Boolean(
+    resolution?.action === 'accept_computed_tax' &&
+      resolution.reason &&
+      resolution.reason.trim().length > 0 &&
+      resolutionTotalsMatchCurrent
+  );
+  const correctedValuesValid = Boolean(
+    resolution?.action === 'correct_invoice_values' && resolutionTotalsMatchCurrent
+  );
+  const acceptReasonLabel = resolution?.reason?.trim() || '';
+
   if (aiTaxable.gt(0) && aiTaxable.minus(computedTaxable).abs().gt(new Decimal('0.50'))) {
-    issues.push({
-      code: 'TAXABLE_TOTAL_MISMATCH',
-      severity: 'error',
-      field: 'computedTaxableTotal',
-      message: `Sum of item taxable values (${fmt2(computedTaxable)}) does not match printed invoice taxable total (${fmt2(aiTaxable)}).`,
-    });
+    if (correctedValuesValid) {
+      issues.push({
+        code: 'TAXABLE_TOTAL_MISMATCH',
+        severity: 'warning',
+        field: 'computedTaxableTotal',
+        message: `Reviewer corrected invoice values: approved taxable (${fmt2(computedTaxable)}) differs from original printed taxable (${fmt2(aiTaxable)}).`,
+      });
+    } else {
+      issues.push({
+        code: 'TAXABLE_TOTAL_MISMATCH',
+        severity: 'error',
+        field: 'computedTaxableTotal',
+        message: `Sum of item taxable values (${fmt2(computedTaxable)}) does not match printed invoice taxable total (${fmt2(aiTaxable)}).`,
+      });
+    }
   }
 
   if (aiCgst.gt(0) && aiCgst.minus(computedCgst).abs().gt(new Decimal('0.50'))) {
-    issues.push({
-      code: 'CGST_TOTAL_MISMATCH',
-      severity: 'error',
-      field: 'computedCgstTotal',
-      message: `Computed CGST (${fmt2(computedCgst)}) does not match printed CGST (${fmt2(aiCgst)}).`,
-    });
+    if (acceptComputedTaxValid) {
+      issues.push({
+        code: 'CGST_TOTAL_MISMATCH',
+        severity: 'warning',
+        field: 'computedCgstTotal',
+        message: `Accepted computed CGST (${fmt2(computedCgst)}) over printed CGST (${fmt2(aiCgst)}) — Reason: ${acceptReasonLabel}`,
+      });
+    } else if (correctedValuesValid) {
+      issues.push({
+        code: 'CGST_TOTAL_MISMATCH',
+        severity: 'warning',
+        field: 'computedCgstTotal',
+        message: `Reviewer corrected invoice values: approved CGST (${fmt2(computedCgst)}) differs from original printed CGST (${fmt2(aiCgst)}).`,
+      });
+    } else {
+      issues.push({
+        code: 'CGST_TOTAL_MISMATCH',
+        severity: 'error',
+        field: 'computedCgstTotal',
+        message: `Computed CGST (${fmt2(computedCgst)}) does not match printed CGST (${fmt2(aiCgst)}).`,
+      });
+    }
   }
 
   if (aiSgst.gt(0) && aiSgst.minus(computedSgst).abs().gt(new Decimal('0.50'))) {
-    issues.push({
-      code: 'SGST_TOTAL_MISMATCH',
-      severity: 'error',
-      field: 'computedSgstTotal',
-      message: `Computed SGST (${fmt2(computedSgst)}) does not match printed SGST (${fmt2(aiSgst)}).`,
-    });
+    if (acceptComputedTaxValid) {
+      issues.push({
+        code: 'SGST_TOTAL_MISMATCH',
+        severity: 'warning',
+        field: 'computedSgstTotal',
+        message: `Accepted computed SGST (${fmt2(computedSgst)}) over printed SGST (${fmt2(aiSgst)}) — Reason: ${acceptReasonLabel}`,
+      });
+    } else if (correctedValuesValid) {
+      issues.push({
+        code: 'SGST_TOTAL_MISMATCH',
+        severity: 'warning',
+        field: 'computedSgstTotal',
+        message: `Reviewer corrected invoice values: approved SGST (${fmt2(computedSgst)}) differs from original printed SGST (${fmt2(aiSgst)}).`,
+      });
+    } else {
+      issues.push({
+        code: 'SGST_TOTAL_MISMATCH',
+        severity: 'error',
+        field: 'computedSgstTotal',
+        message: `Computed SGST (${fmt2(computedSgst)}) does not match printed SGST (${fmt2(aiSgst)}).`,
+      });
+    }
   }
 
   if (aiIgst.gt(0) && aiIgst.minus(computedIgst).abs().gt(new Decimal('0.50'))) {
-    issues.push({
-      code: 'IGST_TOTAL_MISMATCH',
-      severity: 'error',
-      field: 'computedIgstTotal',
-      message: `Computed IGST (${fmt2(computedIgst)}) does not match printed IGST (${fmt2(aiIgst)}).`,
-    });
+    if (acceptComputedTaxValid) {
+      issues.push({
+        code: 'IGST_TOTAL_MISMATCH',
+        severity: 'warning',
+        field: 'computedIgstTotal',
+        message: `Accepted computed IGST (${fmt2(computedIgst)}) over printed IGST (${fmt2(aiIgst)}) — Reason: ${acceptReasonLabel}`,
+      });
+    } else if (correctedValuesValid) {
+      issues.push({
+        code: 'IGST_TOTAL_MISMATCH',
+        severity: 'warning',
+        field: 'computedIgstTotal',
+        message: `Reviewer corrected invoice values: approved IGST (${fmt2(computedIgst)}) differs from original printed IGST (${fmt2(aiIgst)}).`,
+      });
+    } else {
+      issues.push({
+        code: 'IGST_TOTAL_MISMATCH',
+        severity: 'error',
+        field: 'computedIgstTotal',
+        message: `Computed IGST (${fmt2(computedIgst)}) does not match printed IGST (${fmt2(aiIgst)}).`,
+      });
+    }
   }
 
   // Invoice total discrepancy check (allowing round-off within tolerance if roundOff wasn't explicitly separated)
@@ -518,12 +663,28 @@ export function recalculateAndValidateInvoice(
     const diffWithRoundOff = aiInvoiceTotal.minus(computedGross).abs();
     const diffWithoutRoundOff = aiInvoiceTotal.minus(totalWithoutRoundOff).abs();
     if (diffWithRoundOff.gt(tolerance)) {
-      issues.push({
-        code: 'INVOICE_TOTAL_MISMATCH',
-        severity: 'error',
-        field: 'computedInvoiceTotal',
-        message: `Computed invoice total (${fmt2(computedGross)}) differs from printed invoice payable total (${fmt2(aiInvoiceTotal)}) by ₹${fmt2(diffWithRoundOff)}.`,
-      });
+      if (acceptComputedTaxValid) {
+        issues.push({
+          code: 'INVOICE_TOTAL_MISMATCH',
+          severity: 'warning',
+          field: 'computedInvoiceTotal',
+          message: `Accepted computed invoice total (${fmt2(computedGross)}) vs printed payable (${fmt2(aiInvoiceTotal)}) — Reason: ${acceptReasonLabel}`,
+        });
+      } else if (correctedValuesValid) {
+        issues.push({
+          code: 'INVOICE_TOTAL_MISMATCH',
+          severity: 'warning',
+          field: 'computedInvoiceTotal',
+          message: `Reviewer corrected invoice values: approved invoice total (${fmt2(computedGross)}) differs from original printed payable (${fmt2(aiInvoiceTotal)}).`,
+        });
+      } else {
+        issues.push({
+          code: 'INVOICE_TOTAL_MISMATCH',
+          severity: 'error',
+          field: 'computedInvoiceTotal',
+          message: `Computed invoice total (${fmt2(computedGross)}) differs from printed invoice payable total (${fmt2(aiInvoiceTotal)}) by ₹${fmt2(diffWithRoundOff)}.`,
+        });
+      }
     } else if (diffWithoutRoundOff.gt(new Decimal('0.01')) && roundOff.eq(0)) {
       // Small rounding difference within ₹1.00 tolerance (e.g. 8241.12 vs 8241)
       issues.push({
@@ -533,6 +694,15 @@ export function recalculateAndValidateInvoice(
         message: `Rounding difference of ₹${fmt2(aiInvoiceTotal.minus(totalWithoutRoundOff))} between exact total (${fmt2(totalWithoutRoundOff)}) and payable (${fmt2(aiInvoiceTotal)}).`,
       });
     }
+  }
+
+  if (isOnHold) {
+    issues.push({
+      code: 'INVOICE_ON_HOLD',
+      severity: 'error',
+      field: 'taxDiscrepancyResolution',
+      message: `Invoice kept On Hold${acceptReasonLabel ? `: ${acceptReasonLabel}` : '.'} Verification and BUSY export are blocked until resolved.`,
+    });
   }
 
   // Duplicate key check if passed
@@ -551,12 +721,14 @@ export function recalculateAndValidateInvoice(
 
   const hasErrors = issues.some((i) => i.severity === 'error');
   let reviewStatus: ReviewStatus;
-  if (hasErrors) {
+  if (isOnHold) {
+    reviewStatus = 'On Hold';
+  } else if (hasErrors) {
     reviewStatus = 'Error';
   } else if (rawInvoice.humanVerified && issues.length === 0) {
     reviewStatus = 'Verified';
   } else if (rawInvoice.humanVerified) {
-    // Human explicitly verified despite non-critical warnings (e.g., missing HSN on scanned bill)
+    // Human explicitly verified despite non-critical warnings (e.g., missing HSN on scanned bill or accepted computed tax)
     reviewStatus = 'Verified';
   } else {
     reviewStatus = 'Needs Review';
@@ -582,7 +754,7 @@ export function recalculateAndValidateInvoice(
     items: recalculatedItems,
     validationIssues: issues,
     reviewStatus,
-    humanVerified: hasErrors ? false : rawInvoice.humanVerified,
+    humanVerified: isOnHold || hasErrors ? false : rawInvoice.humanVerified,
   };
 }
 
@@ -612,12 +784,13 @@ export function detectDuplicatesInList(invoices: ExtractedInvoice[]): ExtractedI
         message: `Duplicate invoice "${inv.invoiceNumber}" found for party ${partyKey} in FY ${inv.financialYear}.`,
       });
     }
+    const isOnHold = inv.taxDiscrepancyResolution?.action === 'keep_on_hold' || inv.reviewStatus === 'On Hold';
     const hasErrors = filteredIssues.some((i) => i.severity === 'error');
     return {
       ...inv,
       validationIssues: filteredIssues,
-      humanVerified: hasErrors ? false : inv.humanVerified,
-      reviewStatus: hasErrors ? 'Error' : inv.humanVerified ? 'Verified' : 'Needs Review',
+      humanVerified: isOnHold || hasErrors ? false : inv.humanVerified,
+      reviewStatus: isOnHold ? 'On Hold' : hasErrors ? 'Error' : inv.humanVerified ? 'Verified' : 'Needs Review',
     };
   });
 }

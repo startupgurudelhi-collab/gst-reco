@@ -31,11 +31,16 @@ class MockPersistentPgPool implements PgPoolLike {
   exports = new Map<string, Record<string, unknown>>();
   reconRuns = new Map<string, Record<string, unknown>>();
   reconRows = new Map<string, Record<string, unknown>>();
+  notes = new Map<string, Record<string, unknown>>();
+  noteItems = new Map<string, Record<string, unknown>>();
+  gstr1Templates = new Map<string, Record<string, unknown>>();
+  gstr1Exports = new Map<string, Record<string, unknown>>();
   settings: Record<string, unknown> = {
     id: 1,
     company_name: 'LEGOMARK INDIA',
     default_round_off_tolerance: '1.00',
     backup_retention_days: 365,
+    gstr1_rules: null,
     updated_at: new Date().toISOString(),
   };
   executedStatements: string[] = [];
@@ -105,6 +110,21 @@ class MockPersistentPgPool implements PgPoolLike {
       );
       return { rows: rows as T[] };
     }
+    if (/^SELECT \* FROM credit_debit_notes/i.test(norm)) {
+      return { rows: [...this.notes.values()] as T[] };
+    }
+    if (/^SELECT \* FROM credit_debit_note_items/i.test(norm)) {
+      const rows = [...this.noteItems.values()].sort(
+        (a, b) => Number(a.sl_no) - Number(b.sl_no)
+      );
+      return { rows: rows as T[] };
+    }
+    if (/^SELECT \* FROM gstr1_templates/i.test(norm)) {
+      return { rows: [...this.gstr1Templates.values()] as T[] };
+    }
+    if (/^SELECT \* FROM gstr1_exports/i.test(norm)) {
+      return { rows: [...this.gstr1Exports.values()] as T[] };
+    }
     if (/^SELECT \* FROM app_settings WHERE id = 1$/i.test(norm)) {
       return { rows: [this.settings] as T[] };
     }
@@ -140,14 +160,15 @@ class MockPersistentPgPool implements PgPoolLike {
     if (/^INSERT INTO document_batches /i.test(norm)) {
       const [
         id, client_id, category, financial_year, return_period, original_filename,
-        stored_file_path, file_size_bytes, page_count, status, error_message,
-        model_used, attempted_model, alternative_model,
-        invoice_count, uploaded_by, created_at, updated_at,
+        stored_file_path, file_size_bytes, page_count, processed_pages, processing_stage,
+        status, error_message, model_used, attempted_model, alternative_model,
+        chunk_states, invoice_count, uploaded_by, created_at, updated_at,
       ] = values;
       this.batches.set(String(id), {
         id, client_id, category, financial_year, return_period, original_filename,
-        stored_file_path, file_size_bytes, page_count, status, error_message,
-        model_used, attempted_model, alternative_model,
+        stored_file_path, file_size_bytes, page_count, processed_pages, processing_stage,
+        status, error_message, model_used, attempted_model, alternative_model,
+        chunk_states: chunk_states ? JSON.parse(String(chunk_states)) : [],
         invoice_count, uploaded_by, created_at, updated_at,
       });
       return { rows: [] };
@@ -162,6 +183,8 @@ class MockPersistentPgPool implements PgPoolLike {
         ai_taxable_total, ai_cgst_total, ai_sgst_total, ai_igst_total, ai_cess_total, ai_invoice_total,
         computed_taxable_total, computed_cgst_total, computed_sgst_total, computed_igst_total, computed_cess_total, computed_invoice_total,
         validation_issues, review_status, human_verified, verified_by, verified_at, notes,
+        gstr1_supply_type, ecommerce_gstin, applicable_tax_rate_pct,
+        original_extracted_snapshot, tax_discrepancy_resolution, resolution_history,
         created_at, updated_at,
       ] = values;
       this.invoices.set(String(id), {
@@ -174,6 +197,14 @@ class MockPersistentPgPool implements PgPoolLike {
         computed_taxable_total, computed_cgst_total, computed_sgst_total, computed_igst_total, computed_cess_total, computed_invoice_total,
         validation_issues: JSON.parse(String(validation_issues)),
         review_status, human_verified, verified_by, verified_at, notes,
+        gstr1_supply_type, ecommerce_gstin, applicable_tax_rate_pct,
+        original_extracted_snapshot: original_extracted_snapshot
+          ? JSON.parse(String(original_extracted_snapshot))
+          : null,
+        tax_discrepancy_resolution: tax_discrepancy_resolution
+          ? JSON.parse(String(tax_discrepancy_resolution))
+          : null,
+        resolution_history: resolution_history ? JSON.parse(String(resolution_history)) : [],
         created_at, updated_at,
       });
       return { rows: [] };
@@ -233,13 +264,81 @@ class MockPersistentPgPool implements PgPoolLike {
       });
       return { rows: [] };
     }
+    if (/^INSERT INTO credit_debit_notes /i.test(norm)) {
+      const [
+        id, batch_id, client_id, note_type, financial_year, return_period,
+        page_start, page_end, note_number, normalized_note_no, note_date,
+        original_invoice_number, original_invoice_date, note_reason,
+        supplier_name, supplier_gstin, receiver_name, receiver_gstin,
+        place_of_supply, supply_classification, tax_treatment, reverse_charge, pre_gst,
+        additional_charges, discount_total, round_off,
+        ai_taxable_total, ai_cgst_total, ai_sgst_total, ai_igst_total, ai_cess_total, ai_note_total,
+        computed_taxable_total, computed_cgst_total, computed_sgst_total, computed_igst_total, computed_cess_total, computed_note_total,
+        validation_issues, review_status, human_verified, verified_by, verified_at, notes,
+        created_at, updated_at,
+      ] = values;
+      this.notes.set(String(id), {
+        id, batch_id, client_id, note_type, financial_year, return_period,
+        page_start, page_end, note_number, normalized_note_no, note_date,
+        original_invoice_number, original_invoice_date, note_reason,
+        supplier_name, supplier_gstin, receiver_name, receiver_gstin,
+        place_of_supply, supply_classification, tax_treatment, reverse_charge, pre_gst,
+        additional_charges, discount_total, round_off,
+        ai_taxable_total, ai_cgst_total, ai_sgst_total, ai_igst_total, ai_cess_total, ai_note_total,
+        computed_taxable_total, computed_cgst_total, computed_sgst_total, computed_igst_total, computed_cess_total, computed_note_total,
+        validation_issues: JSON.parse(String(validation_issues)),
+        review_status, human_verified, verified_by, verified_at, notes,
+        created_at, updated_at,
+      });
+      return { rows: [] };
+    }
+    if (/^INSERT INTO credit_debit_note_items /i.test(norm)) {
+      const [
+        id, note_id, sl_no, description, hsn_code, quantity, units, rate, discount,
+        taxable_value, gst_rate, cgst_rate, cgst_amount, sgst_rate, sgst_amount,
+        igst_rate, igst_amount, cess_amount, line_total,
+      ] = values;
+      this.noteItems.set(String(id), {
+        id, note_id, sl_no, description, hsn_code, quantity, units, rate, discount,
+        taxable_value, gst_rate, cgst_rate, cgst_amount, sgst_rate, sgst_amount,
+        igst_rate, igst_amount, cess_amount, line_total,
+      });
+      return { rows: [] };
+    }
+    if (/^INSERT INTO gstr1_templates /i.test(norm)) {
+      const [
+        id, filename, version, stored_file_path, file_size_bytes, status,
+        validated_sheets, validation_summary, uploaded_by, uploaded_at, activated_at, deactivated_at,
+      ] = values;
+      this.gstr1Templates.set(String(id), {
+        id, filename, version, stored_file_path, file_size_bytes, status,
+        validated_sheets: JSON.parse(String(validated_sheets)),
+        validation_summary: JSON.parse(String(validation_summary)),
+        uploaded_by, uploaded_at, activated_at, deactivated_at,
+      });
+      return { rows: [] };
+    }
+    if (/^INSERT INTO gstr1_exports /i.test(norm)) {
+      const [
+        id, client_id, financial_year, return_period, template_id, template_version,
+        filename, stored_file_path, summary, generated_by, created_at,
+      ] = values;
+      this.gstr1Exports.set(String(id), {
+        id, client_id, financial_year, return_period, template_id, template_version,
+        filename, stored_file_path,
+        summary: JSON.parse(String(summary)),
+        generated_by, created_at,
+      });
+      return { rows: [] };
+    }
     if (/^INSERT INTO app_settings /i.test(norm)) {
-      const [company_name, default_round_off_tolerance, backup_retention_days] = values;
+      const [company_name, default_round_off_tolerance, backup_retention_days, gstr1_rules] = values;
       this.settings = {
         id: 1,
         company_name,
         default_round_off_tolerance,
         backup_retention_days,
+        gstr1_rules: gstr1_rules ? JSON.parse(String(gstr1_rules)) : null,
         updated_at: new Date().toISOString(),
       };
       return { rows: [] };
@@ -252,6 +351,26 @@ class MockPersistentPgPool implements PgPoolLike {
     }
     if (/^DELETE FROM invoice_line_items WHERE id = \$1$/i.test(norm)) {
       this.lineItems.delete(String(values[0]));
+      return { rows: [] };
+    }
+    if (/^DELETE FROM credit_debit_note_items WHERE id = \$1$/i.test(norm)) {
+      this.noteItems.delete(String(values[0]));
+      return { rows: [] };
+    }
+    if (/^DELETE FROM gstr1_exports WHERE id = \$1$/i.test(norm)) {
+      this.gstr1Exports.delete(String(values[0]));
+      return { rows: [] };
+    }
+    if (/^DELETE FROM gstr1_templates WHERE id = \$1$/i.test(norm)) {
+      this.gstr1Templates.delete(String(values[0]));
+      return { rows: [] };
+    }
+    if (/^DELETE FROM credit_debit_notes WHERE id = \$1$/i.test(norm)) {
+      const noteId = String(values[0]);
+      this.notes.delete(noteId);
+      for (const [nid, it] of this.noteItems.entries()) {
+        if (it.note_id === noteId) this.noteItems.delete(nid);
+      }
       return { rows: [] };
     }
     if (/^DELETE FROM reconciliation_rows WHERE id = \$1$/i.test(norm)) {
@@ -368,6 +487,7 @@ async function runPersistenceTests() {
     assert.equal(diag1.storageWritable, true);
     assert.ok(mockPg.migrations.has('001_initial_schema.sql'));
     assert.ok(mockPg.migrations.has('002_persistence_hardening.sql'));
+    assert.ok(mockPg.migrations.has('003_gstr1_preparation.sql'));
 
     await auth.syncEnvSuperAdminIfConfigured();
 

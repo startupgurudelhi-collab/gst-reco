@@ -22,8 +22,19 @@ import {
 } from './src/server/auth.ts';
 import { generateBusyExcelBuffer, saveBusyExportFile } from './src/server/busyExcel.ts';
 import {
+  generateAndSaveGstr1Excel,
+  previewAndValidateGstr1,
+} from './src/server/gstr1Converter.ts';
+import {
+  saveGstr1TemplateFile,
+  validateGstr1TemplateBuffer,
+} from './src/server/gstr1Template.ts';
+import { processNotePdfBatchWithGemini } from './src/server/noteExtractor.ts';
+import {
+  ChunkExtractionPartialError,
   classifyGeminiError,
   formatFriendlyGeminiError,
+  isValidPdfBuffer,
   processPdfBatchWithGemini,
 } from './src/server/pdfExtractor.ts';
 import {
@@ -41,22 +52,41 @@ import {
   initializeStorage,
   readDb,
   resolveSafeStoragePath,
+  TEMPLATES_DIR,
   UPLOADS_DIR,
   updateDb,
 } from './src/server/storage.ts';
 import {
+  buildComputedTotalsSnapshot,
+  buildPrintedTotalsSnapshot,
+  captureOriginalExtractedSnapshot,
   detectDuplicatesInList,
   recalculateAndValidateInvoice,
   validateGstin,
 } from './src/shared/gstValidator.ts';
-import type {
-  BusyExportRecord,
-  ClientRecord,
-  DocumentBatch,
-  DocumentCategory,
-  ExtractedInvoice,
-  ReconciliationRun,
-  UserRecord,
+import {
+  DEFAULT_GSTR1_RULES,
+  detectDuplicateNotesInList,
+  recalculateAndValidateNote,
+} from './src/shared/gstr1Rules.ts';
+import {
+  MAX_PDF_UPLOAD_BYTES,
+  MAX_PDF_UPLOAD_MB,
+  type BatchChunkState,
+  type BusyExportRecord,
+  type ClientRecord,
+  type CreditDebitNoteRecord,
+  type CreditDebitNoteType,
+  type DocumentBatch,
+  type DocumentCategory,
+  type ExtractedInvoice,
+  type ExtractionJobStatus,
+  type Gstr1ExportRecord,
+  type Gstr1TemplateRecord,
+  type ReconciliationRun,
+  type TaxDiscrepancyResolution,
+  type TaxDiscrepancyResolutionAction,
+  type UserRecord,
 } from './src/shared/types.ts';
 
 dotenv.config();
@@ -70,9 +100,74 @@ app.use(express.json({ limit: '10mb' }));
 const uploadMemory = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 50 * 1024 * 1024, // 50 MB max per document
+    fileSize: MAX_PDF_UPLOAD_BYTES, // 50 MB max per document
   },
 });
+
+const PDF_UPLOAD_TMP_DIR = path.join(UPLOADS_DIR, '.tmp');
+fsSync.mkdirSync(PDF_UPLOAD_TMP_DIR, { recursive: true });
+
+const uploadPdfDisk = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      fsSync.mkdirSync(PDF_UPLOAD_TMP_DIR, { recursive: true });
+      cb(null, PDF_UPLOAD_TMP_DIR);
+    },
+    filename: (_req, file, cb) => {
+      cb(null, `${crypto.randomUUID()}_${sanitizeFilename(file.originalname || 'document.pdf')}`);
+    },
+  }),
+  limits: {
+    fileSize: MAX_PDF_UPLOAD_BYTES, // Exact 50 MB = 52,428,800 bytes
+    files: 1,
+  },
+});
+
+function singlePdfUploadMiddleware(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  uploadPdfDisk.single('file')(req, res, (err: unknown) => {
+    if (!err) {
+      next();
+      return;
+    }
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        res.status(413).json({
+          error: `PDF file exceeds the maximum allowed upload size of ${MAX_PDF_UPLOAD_MB} MB (${MAX_PDF_UPLOAD_BYTES.toLocaleString()} bytes).`,
+        });
+        return;
+      }
+      res.status(400).json({ error: `File upload rejected: ${err.message}` });
+      return;
+    }
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'PDF upload failed.',
+    });
+  });
+}
+
+async function validateUploadedPdfFileMagicBytes(filePath: string): Promise<boolean> {
+  const handle = await fs.open(filePath, 'r');
+  try {
+    const headerBuf = Buffer.alloc(1024);
+    const { bytesRead } = await handle.read(headerBuf, 0, 1024, 0);
+    return isValidPdfBuffer(headerBuf.subarray(0, bytesRead));
+  } finally {
+    await handle.close();
+  }
+}
+
+async function safeUnlinkTempFile(filePath: string | undefined) {
+  if (!filePath) return;
+  try {
+    await fs.unlink(filePath);
+  } catch {
+    // Already moved or removed
+  }
+}
 
 function sanitizeFilename(name: string): string {
   return path.basename(name).replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -89,6 +184,54 @@ function assertClientAccess(req: AuthRequest, res: express.Response): string | n
     return null;
   }
   return clientId;
+}
+
+// Client-scoped live PDF extraction job tracker for UI progress loader
+const extractionJobs = new Map<string, ExtractionJobStatus>();
+
+function updateExtractionJob(
+  jobId: string | undefined,
+  patch: Partial<ExtractionJobStatus> & {
+    clientId: string;
+    category: DocumentCategory;
+    filename: string;
+  }
+) {
+  if (!jobId) return;
+  const existing = extractionJobs.get(jobId);
+  const next: ExtractionJobStatus = {
+    jobId,
+    clientId: patch.clientId,
+    category: patch.category,
+    filename: patch.filename,
+    status: patch.status ?? existing?.status ?? 'uploading',
+    stage: patch.stage ?? existing?.stage ?? 'Uploading PDF...',
+    completedPages: patch.completedPages ?? existing?.completedPages ?? 0,
+    totalPages: patch.totalPages ?? existing?.totalPages ?? 0,
+    currentPageRange:
+      patch.currentPageRange !== undefined ? patch.currentPageRange : existing?.currentPageRange,
+    totalChunks: patch.totalChunks !== undefined ? patch.totalChunks : existing?.totalChunks,
+    completedChunks:
+      patch.completedChunks !== undefined ? patch.completedChunks : existing?.completedChunks,
+    pendingChunks: patch.pendingChunks !== undefined ? patch.pendingChunks : existing?.pendingChunks,
+    failedChunks: patch.failedChunks !== undefined ? patch.failedChunks : existing?.failedChunks,
+    chunks: patch.chunks !== undefined ? patch.chunks : existing?.chunks,
+    batchId: patch.batchId ?? existing?.batchId,
+    extractedCount: patch.extractedCount ?? existing?.extractedCount,
+    error: patch.error !== undefined ? patch.error : existing?.error,
+    updatedAt: new Date().toISOString(),
+  };
+  extractionJobs.set(jobId, next);
+
+  // Opportunistic cleanup of jobs older than 1 hour
+  if (extractionJobs.size > 200) {
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    for (const [key, job] of extractionJobs.entries()) {
+      if (Date.parse(job.updatedAt) < cutoff) {
+        extractionJobs.delete(key);
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -241,6 +384,7 @@ app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res) => {
         verified: invoices.filter((i) => i.reviewStatus === 'Verified').length,
         needsReview: invoices.filter((i) => i.reviewStatus === 'Needs Review').length,
         error: invoices.filter((i) => i.reviewStatus === 'Error').length,
+        onHold: invoices.filter((i) => i.reviewStatus === 'On Hold').length,
       },
       exportCount: exportsList.length,
       reconciliationCount: reconciliations.length,
@@ -392,7 +536,9 @@ app.delete('/api/clients/:clientId', requireAuth, requireAdmin, async (req: Auth
       state.clients.splice(idx, 1);
       state.batches = state.batches.filter((b) => b.clientId !== clientId);
       state.invoices = state.invoices.filter((i) => i.clientId !== clientId);
+      state.creditDebitNotes = (state.creditDebitNotes || []).filter((n) => n.clientId !== clientId);
       state.exports = state.exports.filter((e) => e.clientId !== clientId);
+      state.gstr1Exports = (state.gstr1Exports || []).filter((e) => e.clientId !== clientId);
       state.reconciliations = state.reconciliations.filter((r) => r.clientId !== clientId);
       for (const u of state.users) {
         u.assignedClientIds = u.assignedClientIds.filter((id) => id !== clientId);
@@ -431,6 +577,22 @@ app.get('/api/clients/:clientId/batches', requireAuth, async (req: AuthRequest, 
   }
 });
 
+app.get(
+  '/api/clients/:clientId/extraction-jobs/:jobId',
+  requireAuth,
+  (req: AuthRequest, res) => {
+    const clientId = assertClientAccess(req, res);
+    if (!clientId) return;
+    const jobId = String(req.params.jobId || '').trim();
+    const job = extractionJobs.get(jobId);
+    if (!job || job.clientId !== clientId) {
+      res.status(404).json({ error: 'Extraction job not found.' });
+      return;
+    }
+    res.json({ job });
+  }
+);
+
 function getExtractionHttpError(err: unknown): { status: number; error: string } {
   const rawErr = err instanceof Error && err.cause ? err.cause : err;
   const info = classifyGeminiError(rawErr);
@@ -454,15 +616,34 @@ async function handlePdfBatchProcessing(params: {
   financialYear: string;
   returnPeriod: string;
   originalFilename: string;
-  pdfBuffer: Buffer;
+  pdfBuffer?: Buffer;
+  tempPdfPath?: string;
+  fileSizeBytes?: number;
   existingBatchId?: string;
+  jobId?: string;
   pdfProcessor?: typeof processPdfBatchWithGemini;
 }) {
   const now = new Date().toISOString();
   const batchId = params.existingBatchId || crypto.randomUUID();
 
+  updateExtractionJob(params.jobId, {
+    clientId: params.client.id,
+    category: params.category,
+    filename: params.originalFilename,
+    batchId,
+    status: 'uploading',
+    stage: 'Saving PDF to persistent storage...',
+    completedPages: 0,
+    totalPages: 0,
+  });
+
+  let initialChunks: BatchChunkState[] | undefined;
+  let existingBatchInvoices: ExtractedInvoice[] = [];
+  let isPartialChunkRetry = false;
+  let resolvedPdfPath: string | null = null;
+
   if (params.existingBatchId) {
-    await updateDb((state) => {
+    const retryMeta = await updateDb((state) => {
       const existing = state.batches.find(
         (b) => b.id === batchId && b.clientId === params.client.id
       );
@@ -472,25 +653,72 @@ async function handlePdfBatchProcessing(params: {
       if (existing.status === 'processing') {
         throw new Error('BATCH_ALREADY_PROCESSING');
       }
-      const hasVerifiedInvoices = state.invoices.some(
-        (inv) =>
-          inv.batchId === batchId &&
-          inv.clientId === params.client.id &&
-          inv.humanVerified === true
+      const batchInvoices = state.invoices.filter(
+        (inv) => inv.batchId === batchId && inv.clientId === params.client.id
       );
-      if (hasVerifiedInvoices) {
+      const hasVerifiedInvoices = batchInvoices.some((inv) => inv.humanVerified === true);
+      const hasRetryableChunkState =
+        Array.isArray(existing.chunks) &&
+        existing.chunks.some((c) => c.status === 'failed' || c.status === 'pending');
+
+      // Preserve verified-batch protection for legacy/full-batch retries;
+      // allow targeted failed-chunk-only retries without touching verified or completed-chunk records.
+      if (hasVerifiedInvoices && !hasRetryableChunkState) {
         throw new Error('BATCH_HAS_VERIFIED_INVOICES');
       }
+
+      const completedPages = hasRetryableChunkState
+        ? (existing.chunks || [])
+            .filter((c) => c.status === 'completed')
+            .reduce((sum, c) => sum + (c.pageEnd - c.pageStart + 1), 0)
+        : 0;
+
       existing.status = 'processing';
+      existing.processedPages = completedPages;
+      existing.processingStage = hasRetryableChunkState
+        ? 'Retrying failed PDF chunks while preserving completed records...'
+        : 'Preparing retry extraction...';
       delete existing.errorMessage;
       existing.updatedAt = now;
+
+      return {
+        storedFilePath: existing.storedFilePath,
+        chunks: hasRetryableChunkState ? existing.chunks : undefined,
+        existingInvoices: hasRetryableChunkState ? batchInvoices : [],
+        partialRetry: hasRetryableChunkState,
+      };
     });
+
+    initialChunks = retryMeta.chunks;
+    existingBatchInvoices = retryMeta.existingInvoices;
+    isPartialChunkRetry = retryMeta.partialRetry;
+    resolvedPdfPath = resolveSafeStoragePath(UPLOADS_DIR, retryMeta.storedFilePath);
   } else {
     const safeClientUploadDir = resolveSafeStoragePath(UPLOADS_DIR, params.client.id);
     await fs.mkdir(safeClientUploadDir, { recursive: true });
     const storedName = `${batchId}_${sanitizeFilename(params.originalFilename)}`;
     const fullPdfPath = resolveSafeStoragePath(safeClientUploadDir, storedName);
-    await fs.writeFile(fullPdfPath, params.pdfBuffer);
+    let storedSize = params.fileSizeBytes ?? params.pdfBuffer?.length ?? 0;
+
+    if (params.tempPdfPath) {
+      try {
+        await fs.rename(params.tempPdfPath, fullPdfPath);
+      } catch {
+        await fs.copyFile(params.tempPdfPath, fullPdfPath);
+        await safeUnlinkTempFile(params.tempPdfPath);
+      }
+      if (!storedSize) {
+        const st = await fs.stat(fullPdfPath);
+        storedSize = st.size;
+      }
+    } else if (params.pdfBuffer) {
+      await fs.writeFile(fullPdfPath, params.pdfBuffer);
+      storedSize = params.pdfBuffer.length;
+    } else {
+      throw new Error('PDF file payload is missing.');
+    }
+
+    resolvedPdfPath = fullPdfPath;
     const relativeStoredPath = path.relative(UPLOADS_DIR, fullPdfPath);
 
     const initialBatch: DocumentBatch = {
@@ -501,8 +729,10 @@ async function handlePdfBatchProcessing(params: {
       returnPeriod: params.returnPeriod,
       originalFilename: params.originalFilename,
       storedFilePath: relativeStoredPath,
-      fileSizeBytes: params.pdfBuffer.length,
+      fileSizeBytes: storedSize,
       pageCount: 0,
+      processedPages: 0,
+      processingStage: 'Reading PDF pages...',
       status: 'processing',
       invoiceCount: 0,
       uploadedBy: params.userId,
@@ -516,6 +746,10 @@ async function handlePdfBatchProcessing(params: {
   }
 
   try {
+    const pdfBuffer =
+      params.pdfBuffer ??
+      (resolvedPdfPath ? await fs.readFile(resolvedPdfPath) : Buffer.alloc(0));
+
     const dbSnapshot = await readDb();
     const existingClientInvoices = dbSnapshot.invoices.filter(
       (inv) =>
@@ -526,8 +760,8 @@ async function handlePdfBatchProcessing(params: {
     );
 
     const runBatchProcessor = params.pdfProcessor || processPdfBatchWithGemini;
-    const { pageCount, invoices, warnings } = await runBatchProcessor({
-      pdfBuffer: params.pdfBuffer,
+    const procResult = await runBatchProcessor({
+      pdfBuffer,
       batchId,
       clientId: params.client.id,
       clientName: params.client.name,
@@ -536,23 +770,106 @@ async function handlePdfBatchProcessing(params: {
       financialYear: params.financialYear,
       returnPeriod: params.returnPeriod,
       existingClientInvoices,
+      existingBatchInvoices: isPartialChunkRetry ? existingBatchInvoices : undefined,
+      initialChunks,
+      onProgress: (prog) => {
+        updateExtractionJob(params.jobId, {
+          clientId: params.client.id,
+          category: params.category,
+          filename: params.originalFilename,
+          batchId,
+          status: prog.status,
+          stage: prog.stage,
+          completedPages: prog.completedPages,
+          totalPages: prog.totalPages,
+          currentPageRange: prog.currentPageRange,
+          totalChunks: prog.totalChunks,
+          completedChunks: prog.completedChunks,
+          pendingChunks: prog.pendingChunks,
+          failedChunks: prog.failedChunks,
+          chunks: prog.chunks,
+        });
+      },
+      onChunkStateChange: async ({ pageCount: pgCount, chunks, completedInvoicesSoFar }) => {
+        const completedPages = chunks
+          .filter((c) => c.status === 'completed')
+          .reduce((sum, c) => sum + (c.pageEnd - c.pageStart + 1), 0);
+        await updateDb((state) => {
+          const b = state.batches.find((item) => item.id === batchId);
+          if (b) {
+            b.pageCount = pgCount;
+            b.processedPages = completedPages;
+            b.chunks = chunks;
+            b.invoiceCount = completedInvoicesSoFar.length;
+            b.updatedAt = new Date().toISOString();
+          }
+          // Preserve all humanVerified invoices for this batch while incrementally persisting completed chunk results
+          const verifiedExisting = state.invoices.filter(
+            (i) => i.batchId === batchId && i.humanVerified === true
+          );
+          const verifiedIds = new Set(verifiedExisting.map((v) => v.id));
+          const otherBatchInvoices = state.invoices.filter((i) => i.batchId !== batchId);
+          const mergedBatchInvoices = [
+            ...verifiedExisting,
+            ...completedInvoicesSoFar.filter((i) => !verifiedIds.has(i.id)),
+          ].sort((a, bInv) => a.pageStart - bInv.pageStart || a.pageEnd - bInv.pageEnd);
+
+          state.invoices = [...otherBatchInvoices, ...mergedBatchInvoices];
+        });
+      },
+    });
+
+    const { pageCount, invoices, warnings } = procResult;
+    const finalChunks = 'chunks' in procResult && Array.isArray(procResult.chunks) ? procResult.chunks : undefined;
+
+    updateExtractionJob(params.jobId, {
+      clientId: params.client.id,
+      category: params.category,
+      filename: params.originalFilename,
+      batchId,
+      status: 'saving',
+      stage: `Saving ${invoices.length} extracted invoice(s) to database...`,
+      completedPages: pageCount,
+      totalPages: pageCount,
+      ...(finalChunks
+        ? {
+            totalChunks: finalChunks.length,
+            completedChunks: finalChunks.filter((c) => c.status === 'completed').length,
+            pendingChunks: finalChunks.filter((c) => c.status === 'pending' || c.status === 'processing').length,
+            failedChunks: finalChunks.filter((c) => c.status === 'failed').length,
+            chunks: finalChunks,
+          }
+        : {}),
     });
 
     const completedBatch = await updateDb((state) => {
+      // Never delete or overwrite human-verified invoices; avoid duplicating them if already included in `invoices`
+      const verifiedExisting = state.invoices.filter(
+        (i) => i.batchId === batchId && i.humanVerified === true
+      );
+      const verifiedIds = new Set(verifiedExisting.map((v) => v.id));
+      const nextBatchInvoices = [
+        ...verifiedExisting,
+        ...invoices.filter((i) => !verifiedIds.has(i.id)),
+      ].sort((a, bInv) => a.pageStart - bInv.pageStart || a.pageEnd - bInv.pageEnd);
+
       const b = state.batches.find((item) => item.id === batchId);
       if (b) {
         b.pageCount = pageCount;
-        b.invoiceCount = invoices.length;
+        b.processedPages = pageCount;
+        b.processingStage = 'Completed';
+        b.invoiceCount = nextBatchInvoices.length;
         b.status = 'completed';
+        if (finalChunks) b.chunks = finalChunks;
         delete b.errorMessage;
         b.updatedAt = new Date().toISOString();
       }
-      // Prevent duplicate invoice records on retry by replacing prior unverified invoices for this batchId,
-      // while never deleting or overwriting human-verified invoices.
-      state.invoices = state.invoices.filter(
-        (i) => i.batchId !== batchId || i.humanVerified === true
-      );
-      state.invoices.push(...invoices);
+
+      state.invoices = [
+        ...state.invoices.filter((i) => i.batchId !== batchId),
+        ...nextBatchInvoices,
+      ];
+
       // Re-run duplicate detection across all client invoices in this category/FY
       const updatedAll = detectDuplicatesInList(
         state.invoices.filter(
@@ -564,7 +881,32 @@ async function handlePdfBatchProcessing(params: {
       return b!;
     });
 
-    return { batch: completedBatch, invoices, warnings };
+    const savedBatchInvoices = (await readDb()).invoices
+      .filter((i) => i.batchId === batchId && i.clientId === params.client.id)
+      .sort((a, bInv) => a.pageStart - bInv.pageStart || a.pageEnd - bInv.pageEnd);
+
+    updateExtractionJob(params.jobId, {
+      clientId: params.client.id,
+      category: params.category,
+      filename: params.originalFilename,
+      batchId,
+      status: 'completed',
+      stage: `Completed — ${savedBatchInvoices.length} invoice(s) extracted across ${pageCount} page(s).`,
+      completedPages: pageCount,
+      totalPages: pageCount,
+      extractedCount: savedBatchInvoices.length,
+      ...(finalChunks
+        ? {
+            totalChunks: finalChunks.length,
+            completedChunks: finalChunks.filter((c) => c.status === 'completed').length,
+            pendingChunks: 0,
+            failedChunks: 0,
+            chunks: finalChunks,
+          }
+        : {}),
+    });
+
+    return { batch: completedBatch, invoices: savedBatchInvoices, warnings };
   } catch (err) {
     if (
       err instanceof Error &&
@@ -572,21 +914,99 @@ async function handlePdfBatchProcessing(params: {
         err.message === 'BATCH_ALREADY_PROCESSING' ||
         err.message === 'BATCH_HAS_VERIFIED_INVOICES')
     ) {
+      updateExtractionJob(params.jobId, {
+        clientId: params.client.id,
+        category: params.category,
+        filename: params.originalFilename,
+        batchId,
+        status: 'failed',
+        stage: 'Extraction blocked',
+        error: err.message,
+      });
       throw err;
     }
+
     const friendlyMsg = formatFriendlyGeminiError(
       err instanceof Error && err.cause ? err.cause : err
     );
+
+    if (err instanceof ChunkExtractionPartialError) {
+      const completedChunksCount = err.chunks.filter((c) => c.status === 'completed').length;
+      const pendingChunksCount = err.chunks.filter(
+        (c) => c.status === 'pending' || c.status === 'processing'
+      ).length;
+      const failedChunksCount = err.chunks.filter((c) => c.status === 'failed').length;
+      const completedPages = err.chunks
+        .filter((c) => c.status === 'completed')
+        .reduce((sum, c) => sum + (c.pageEnd - c.pageStart + 1), 0);
+
+      await updateDb((state) => {
+        const verifiedExisting = state.invoices.filter(
+          (i) => i.batchId === batchId && i.humanVerified === true
+        );
+        const verifiedIds = new Set(verifiedExisting.map((v) => v.id));
+        const preservedBatchInvoices = [
+          ...verifiedExisting,
+          ...err.completedInvoices.filter((i) => !verifiedIds.has(i.id)),
+        ].sort((a, bInv) => a.pageStart - bInv.pageStart || a.pageEnd - bInv.pageEnd);
+
+        const b = state.batches.find((item) => item.id === batchId);
+        if (b) {
+          b.status = 'failed';
+          b.pageCount = err.pageCount;
+          b.processedPages = completedPages;
+          b.chunks = err.chunks;
+          b.invoiceCount = preservedBatchInvoices.length;
+          b.processingStage = `Failed after ${completedChunksCount} of ${err.chunks.length} chunk(s) — completed invoices preserved for retry.`;
+          b.errorMessage = friendlyMsg;
+          b.updatedAt = new Date().toISOString();
+        }
+        state.invoices = [
+          ...state.invoices.filter((i) => i.batchId !== batchId),
+          ...preservedBatchInvoices,
+        ];
+      });
+
+      updateExtractionJob(params.jobId, {
+        clientId: params.client.id,
+        category: params.category,
+        filename: params.originalFilename,
+        batchId,
+        status: 'failed',
+        stage: `Extraction paused — ${completedChunksCount} chunk(s) completed, ${failedChunksCount} failed, ${pendingChunksCount} pending. Retry failed chunks to continue.`,
+        completedPages,
+        totalPages: err.pageCount,
+        totalChunks: err.chunks.length,
+        completedChunks: completedChunksCount,
+        pendingChunks: pendingChunksCount,
+        failedChunks: failedChunksCount,
+        chunks: err.chunks,
+        extractedCount: err.completedInvoices.length,
+        error: friendlyMsg,
+      });
+      throw err;
+    }
+
     await updateDb((state) => {
       const b = state.batches.find((item) => item.id === batchId);
       if (b) {
         b.status = 'failed';
+        b.processingStage = 'Failed';
         b.errorMessage = friendlyMsg;
         b.updatedAt = new Date().toISOString();
       }
       state.invoices = state.invoices.filter(
         (i) => i.batchId !== batchId || i.humanVerified === true
       );
+    });
+    updateExtractionJob(params.jobId, {
+      clientId: params.client.id,
+      category: params.category,
+      filename: params.originalFilename,
+      batchId,
+      status: 'failed',
+      stage: 'Extraction failed — uploaded PDF preserved for retry.',
+      error: friendlyMsg,
     });
     throw err;
   }
@@ -595,24 +1015,39 @@ async function handlePdfBatchProcessing(params: {
 app.post(
   '/api/clients/:clientId/batches/upload',
   requireAuth,
-  uploadMemory.single('file'),
+  singlePdfUploadMiddleware,
   async (req: AuthRequest, res) => {
     const clientId = assertClientAccess(req, res);
-    if (!clientId) return;
+    if (!clientId) {
+      await safeUnlinkTempFile(req.file?.path);
+      return;
+    }
 
+    const file = req.file;
     try {
-      const file = req.file;
       if (!file) {
         res.status(400).json({ error: 'PDF file is required.' });
         return;
       }
-      if (!file.originalname.toLowerCase().endsWith('.pdf') && file.mimetype !== 'application/pdf') {
-        res.status(400).json({ error: 'Only PDF files are accepted.' });
+      if (file.size > MAX_PDF_UPLOAD_BYTES) {
+        await safeUnlinkTempFile(file.path);
+        res.status(413).json({
+          error: `PDF file exceeds the maximum allowed upload size of ${MAX_PDF_UPLOAD_MB} MB (${MAX_PDF_UPLOAD_BYTES.toLocaleString()} bytes).`,
+        });
+        return;
+      }
+      const isActualPdf = await validateUploadedPdfFileMagicBytes(file.path);
+      if (!isActualPdf) {
+        await safeUnlinkTempFile(file.path);
+        res.status(400).json({
+          error: 'Invalid file type: uploaded file is not a valid PDF document (missing %PDF- signature).',
+        });
         return;
       }
 
       const category = String(req.body?.category || '').toLowerCase() as DocumentCategory;
       if (category !== 'sales' && category !== 'purchase') {
+        await safeUnlinkTempFile(file.path);
         res.status(400).json({ error: 'Category must be "sales" or "purchase".' });
         return;
       }
@@ -620,12 +1055,14 @@ app.post(
       const db = await readDb();
       const client = db.clients.find((c) => c.id === clientId);
       if (!client) {
+        await safeUnlinkTempFile(file.path);
         res.status(404).json({ error: 'Client not found.' });
         return;
       }
 
       const financialYear = String(req.body?.financialYear || client.defaultFinancialYear).trim();
       const returnPeriod = String(req.body?.returnPeriod || client.defaultReturnPeriod).trim();
+      const jobId = req.body?.jobId ? String(req.body.jobId).trim() : undefined;
 
       const result = await handlePdfBatchProcessing({
         client,
@@ -634,11 +1071,15 @@ app.post(
         financialYear,
         returnPeriod,
         originalFilename: file.originalname,
-        pdfBuffer: file.buffer,
+        tempPdfPath: file.path,
+        fileSizeBytes: file.size,
+        jobId,
+        pdfProcessor: req.app.locals.pdfProcessor as typeof processPdfBatchWithGemini | undefined,
       });
 
       res.status(201).json(result);
     } catch (err) {
+      await safeUnlinkTempFile(file?.path);
       console.error('Upload batch error:', err);
       const { status, error } = getExtractionHttpError(err);
       res.status(status).json({ error });
@@ -680,6 +1121,8 @@ app.post('/api/clients/:clientId/batches/sample', requireAuth, async (req: AuthR
       req.body?.returnPeriod || (category === 'sales' ? '05/2026' : '10/2026')
     ).trim();
 
+    const jobId = req.body?.jobId ? String(req.body.jobId).trim() : undefined;
+
     const result = await handlePdfBatchProcessing({
       client,
       userId: req.user!.id,
@@ -688,6 +1131,7 @@ app.post('/api/clients/:clientId/batches/sample', requireAuth, async (req: AuthR
       returnPeriod,
       originalFilename: sampleFilename,
       pdfBuffer,
+      jobId,
     });
 
     res.status(201).json(result);
@@ -729,7 +1173,10 @@ app.post(
           inv.clientId === clientId &&
           inv.humanVerified === true
       );
-      if (hasVerifiedInvoices) {
+      const hasRetryableChunkState =
+        Array.isArray(batch.chunks) &&
+        batch.chunks.some((c) => c.status === 'failed' || c.status === 'pending');
+      if (hasVerifiedInvoices && !hasRetryableChunkState) {
         res.status(409).json({ error: VERIFIED_BATCH_RETRY_BLOCKED_MESSAGE });
         return;
       }
@@ -745,6 +1192,7 @@ app.post(
       }
 
       const pdfBuffer = await fs.readFile(fullPath);
+      const jobId = req.body?.jobId ? String(req.body.jobId).trim() : undefined;
       const result = await handlePdfBatchProcessing({
         existingBatchId: batch.id,
         client,
@@ -754,6 +1202,7 @@ app.post(
         returnPeriod: batch.returnPeriod,
         originalFilename: batch.originalFilename,
         pdfBuffer,
+        jobId,
         pdfProcessor: req.app.locals.pdfProcessor as typeof processPdfBatchWithGemini | undefined,
       });
 
@@ -832,15 +1281,23 @@ app.patch(
 
     try {
       const invoiceId = String(req.params.invoiceId);
-      const body = req.body as Partial<ExtractedInvoice>;
+      const body = req.body as Partial<ExtractedInvoice> & {
+        resolutionAction?: TaxDiscrepancyResolutionAction;
+        resolutionReason?: string;
+      };
 
       const updated = await updateDb((state) => {
         const idx = state.invoices.findIndex((i) => i.id === invoiceId && i.clientId === clientId);
         if (idx === -1) return null;
 
         const existing = state.invoices[idx];
+        const originalSnapshot = captureOriginalExtractedSnapshot(existing);
+        const now = new Date().toISOString();
+
+        // Original PDF-extracted AI totals are strictly preserved and never overwritten
         const merged: ExtractedInvoice = {
           ...existing,
+          originalExtractedSnapshot: originalSnapshot,
           docType: body.docType ?? existing.docType,
           invoiceNumber: body.invoiceNumber !== undefined ? String(body.invoiceNumber) : existing.invoiceNumber,
           invoiceDate: body.invoiceDate !== undefined ? String(body.invoiceDate) : existing.invoiceDate,
@@ -857,20 +1314,67 @@ app.patch(
             body.additionalCharges !== undefined ? String(body.additionalCharges) : existing.additionalCharges,
           discountTotal: body.discountTotal !== undefined ? String(body.discountTotal) : existing.discountTotal,
           roundOff: body.roundOff !== undefined ? String(body.roundOff) : existing.roundOff,
-          aiInvoiceTotal: body.aiInvoiceTotal !== undefined ? String(body.aiInvoiceTotal) : existing.aiInvoiceTotal,
+          // Keep original extracted totals immutable
+          aiTaxableTotal: originalSnapshot.aiTaxableTotal,
+          aiCgstTotal: originalSnapshot.aiCgstTotal,
+          aiSgstTotal: originalSnapshot.aiSgstTotal,
+          aiIgstTotal: originalSnapshot.aiIgstTotal,
+          aiCessTotal: originalSnapshot.aiCessTotal,
+          aiInvoiceTotal: originalSnapshot.aiInvoiceTotal,
           items: Array.isArray(body.items) ? body.items : existing.items,
           humanVerified: body.humanVerified !== undefined ? Boolean(body.humanVerified) : existing.humanVerified,
           notes: body.notes !== undefined ? String(body.notes) : existing.notes,
-          updatedAt: new Date().toISOString(),
+          gstr1SupplyType:
+            body.gstr1SupplyType !== undefined ? body.gstr1SupplyType : existing.gstr1SupplyType,
+          ecommerceGstin:
+            body.ecommerceGstin !== undefined
+              ? String(body.ecommerceGstin).trim().toUpperCase()
+              : existing.ecommerceGstin,
+          applicableTaxRatePct:
+            body.applicableTaxRatePct !== undefined
+              ? String(body.applicableTaxRatePct).trim()
+              : existing.applicableTaxRatePct,
+          updatedAt: now,
         };
 
-        if (merged.humanVerified) {
-          merged.verifiedBy = req.user!.id;
-          merged.verifiedAt = new Date().toISOString();
+        if (merged.humanVerified && merged.taxDiscrepancyResolution?.action === 'keep_on_hold') {
+          throw new Error('CANNOT_VERIFY_ON_HOLD');
         }
 
         const tolerance = Number(state.settings.defaultRoundOffTolerance || 1.0);
+
+        // If reviewer explicitly invoked a resolution action through PATCH (e.g. Correct Invoice Values)
+        if (body.resolutionAction === 'correct_invoice_values') {
+          const preCalc = recalculateAndValidateInvoice(
+            { ...merged, taxDiscrepancyResolution: undefined, humanVerified: false },
+            { roundOffTolerance: tolerance }
+          );
+          const resolutionEntry: TaxDiscrepancyResolution = {
+            action: 'correct_invoice_values',
+            reason:
+              (body.resolutionReason || '').trim() ||
+              'Reviewer corrected invoice/item values and recalculated GST.',
+            resolvedBy: req.user!.id,
+            resolvedByName: req.user!.name,
+            resolvedAt: now,
+            printedTotals: buildPrintedTotalsSnapshot(preCalc),
+            approvedTotals: buildComputedTotalsSnapshot(preCalc),
+          };
+          merged.taxDiscrepancyResolution = resolutionEntry;
+          merged.resolutionHistory = [...(existing.resolutionHistory || []), resolutionEntry];
+        }
+
         const recalculated = recalculateAndValidateInvoice(merged, { roundOffTolerance: tolerance });
+
+        if (body.humanVerified === true && recalculated.reviewStatus !== 'Verified') {
+          throw new Error('CANNOT_VERIFY_WITH_ERRORS');
+        }
+
+        if (recalculated.humanVerified) {
+          recalculated.verifiedBy = req.user!.id;
+          recalculated.verifiedAt = now;
+        }
+
         state.invoices[idx] = recalculated;
 
         // Re-check duplicates across same client + category
@@ -892,8 +1396,196 @@ app.patch(
 
       res.json({ invoice: updated });
     } catch (err) {
+      if (err instanceof Error && err.message === 'CANNOT_VERIFY_ON_HOLD') {
+        res.status(400).json({
+          error: 'This invoice is currently On Hold. Resolve the tax discrepancy before verifying.',
+        });
+        return;
+      }
+      if (err instanceof Error && err.message === 'CANNOT_VERIFY_WITH_ERRORS') {
+        res.status(400).json({
+          error: 'Resolve all critical validation errors before marking this invoice as Verified.',
+        });
+        return;
+      }
       console.error('Update invoice error:', err);
       res.status(500).json({ error: 'Failed to update invoice.' });
+    }
+  }
+);
+
+app.post(
+  '/api/clients/:clientId/invoices/:invoiceId/resolve-tax',
+  requireAuth,
+  async (req: AuthRequest, res) => {
+    const clientId = assertClientAccess(req, res);
+    if (!clientId) return;
+
+    try {
+      const invoiceId = String(req.params.invoiceId);
+      const action = String(req.body?.action || '').trim() as TaxDiscrepancyResolutionAction;
+      const reason = String(req.body?.reason || '').trim();
+      const markVerified = Boolean(req.body?.markVerified);
+
+      if (
+        action !== 'accept_computed_tax' &&
+        action !== 'correct_invoice_values' &&
+        action !== 'keep_on_hold'
+      ) {
+        res.status(400).json({
+          error:
+            'Invalid resolution action. Must be "accept_computed_tax", "correct_invoice_values", or "keep_on_hold".',
+        });
+        return;
+      }
+
+      if (action === 'accept_computed_tax' && reason.length < 5) {
+        res.status(400).json({
+          error: 'A mandatory reviewer reason (at least 5 characters) is required to Accept Computed Tax.',
+        });
+        return;
+      }
+
+      if (action === 'keep_on_hold' && markVerified) {
+        res.status(400).json({
+          error: 'An invoice kept On Hold cannot be marked as Verified.',
+        });
+        return;
+      }
+
+      const body = (req.body?.invoice || req.body || {}) as Partial<ExtractedInvoice>;
+
+      const updated = await updateDb((state) => {
+        const idx = state.invoices.findIndex((i) => i.id === invoiceId && i.clientId === clientId);
+        if (idx === -1) return null;
+
+        const existing = state.invoices[idx];
+        const originalSnapshot = captureOriginalExtractedSnapshot(existing);
+        const now = new Date().toISOString();
+        const tolerance = Number(state.settings.defaultRoundOffTolerance || 1.0);
+
+        let working: ExtractedInvoice = {
+          ...existing,
+          originalExtractedSnapshot: originalSnapshot,
+          // Always preserve original PDF-extracted printed totals immutably
+          aiTaxableTotal: originalSnapshot.aiTaxableTotal,
+          aiCgstTotal: originalSnapshot.aiCgstTotal,
+          aiSgstTotal: originalSnapshot.aiSgstTotal,
+          aiIgstTotal: originalSnapshot.aiIgstTotal,
+          aiCessTotal: originalSnapshot.aiCessTotal,
+          aiInvoiceTotal: originalSnapshot.aiInvoiceTotal,
+          updatedAt: now,
+        };
+
+        if (action === 'correct_invoice_values') {
+          working = {
+            ...working,
+            docType: body.docType ?? working.docType,
+            invoiceNumber:
+              body.invoiceNumber !== undefined ? String(body.invoiceNumber) : working.invoiceNumber,
+            invoiceDate:
+              body.invoiceDate !== undefined ? String(body.invoiceDate) : working.invoiceDate,
+            supplierName:
+              body.supplierName !== undefined ? String(body.supplierName) : working.supplierName,
+            supplierGstin:
+              body.supplierGstin !== undefined ? String(body.supplierGstin) : working.supplierGstin,
+            receiverName:
+              body.receiverName !== undefined ? String(body.receiverName) : working.receiverName,
+            receiverGstin:
+              body.receiverGstin !== undefined ? String(body.receiverGstin) : working.receiverGstin,
+            shipToName: body.shipToName !== undefined ? String(body.shipToName) : working.shipToName,
+            shipToGstin:
+              body.shipToGstin !== undefined ? String(body.shipToGstin) : working.shipToGstin,
+            placeOfSupply:
+              body.placeOfSupply !== undefined ? String(body.placeOfSupply) : working.placeOfSupply,
+            taxTreatment: body.taxTreatment ?? working.taxTreatment,
+            reverseCharge:
+              body.reverseCharge !== undefined ? Boolean(body.reverseCharge) : working.reverseCharge,
+            additionalCharges:
+              body.additionalCharges !== undefined
+                ? String(body.additionalCharges)
+                : working.additionalCharges,
+            discountTotal:
+              body.discountTotal !== undefined ? String(body.discountTotal) : working.discountTotal,
+            roundOff: body.roundOff !== undefined ? String(body.roundOff) : working.roundOff,
+            items: Array.isArray(body.items) ? body.items : working.items,
+            notes: body.notes !== undefined ? String(body.notes) : working.notes,
+          };
+        }
+
+        // Deterministically compute current totals before recording the resolution snapshot
+        const preCalc = recalculateAndValidateInvoice(
+          { ...working, taxDiscrepancyResolution: undefined, humanVerified: false },
+          { roundOffTolerance: tolerance }
+        );
+
+        const defaultReason =
+          action === 'keep_on_hold'
+            ? 'Kept on hold pending supplier verification'
+            : action === 'correct_invoice_values'
+              ? 'Corrected invoice/item values and recalculated GST'
+              : reason;
+
+        const resolutionEntry: TaxDiscrepancyResolution = {
+          action,
+          reason: reason || defaultReason,
+          resolvedBy: req.user!.id,
+          resolvedByName: req.user!.name,
+          resolvedAt: now,
+          printedTotals: buildPrintedTotalsSnapshot(preCalc),
+          approvedTotals: buildComputedTotalsSnapshot(preCalc),
+        };
+
+        const withResolution: ExtractedInvoice = {
+          ...working,
+          taxDiscrepancyResolution: resolutionEntry,
+          resolutionHistory: [...(existing.resolutionHistory || []), resolutionEntry],
+          humanVerified: action === 'keep_on_hold' ? false : markVerified,
+          ...(action === 'keep_on_hold' ? { verifiedBy: undefined, verifiedAt: undefined } : {}),
+        };
+
+        const recalculated = recalculateAndValidateInvoice(withResolution, {
+          roundOffTolerance: tolerance,
+        });
+
+        if (markVerified && recalculated.reviewStatus !== 'Verified') {
+          throw new Error('CANNOT_VERIFY_WITH_ERRORS');
+        }
+
+        if (recalculated.humanVerified) {
+          recalculated.verifiedBy = req.user!.id;
+          recalculated.verifiedAt = now;
+        }
+
+        state.invoices[idx] = recalculated;
+
+        const sameScope = detectDuplicatesInList(
+          state.invoices.filter(
+            (i) => i.clientId === clientId && i.category === recalculated.category
+          )
+        );
+        const dupMap = new Map(sameScope.map((i) => [i.id, i]));
+        state.invoices = state.invoices.map((i) => dupMap.get(i.id) || i);
+
+        return state.invoices.find((i) => i.id === invoiceId) || recalculated;
+      });
+
+      if (!updated) {
+        res.status(404).json({ error: 'Invoice not found.' });
+        return;
+      }
+
+      res.json({ invoice: updated });
+    } catch (err) {
+      if (err instanceof Error && err.message === 'CANNOT_VERIFY_WITH_ERRORS') {
+        res.status(400).json({
+          error:
+            'Other critical validation errors remain on this invoice. Resolve all blocking errors before marking Verified.',
+        });
+        return;
+      }
+      console.error('Resolve tax discrepancy error:', err);
+      res.status(500).json({ error: 'Failed to apply tax discrepancy resolution.' });
     }
   }
 );
@@ -916,7 +1608,7 @@ app.post(
           if (inv.clientId !== clientId) return inv;
           if (batchId && inv.batchId !== batchId) return inv;
           if (category && inv.category !== category) return inv;
-          if (inv.reviewStatus === 'Error') return inv;
+          if (inv.reviewStatus === 'Error' || inv.reviewStatus === 'On Hold') return inv;
           if (inv.reviewStatus === 'Needs Review') {
             verifiedCount++;
             return recalculateAndValidateInvoice({
@@ -1007,6 +1699,9 @@ app.post('/api/clients/:clientId/exports/busy', requireAuth, async (req: AuthReq
     const batchId = req.body?.batchId ? String(req.body.batchId) : undefined;
     const financialYear = req.body?.financialYear ? String(req.body.financialYear) : undefined;
     const returnPeriod = req.body?.returnPeriod ? String(req.body.returnPeriod) : undefined;
+    const invoiceIds = Array.isArray(req.body?.invoiceIds)
+      ? req.body.invoiceIds.map((id: unknown) => String(id))
+      : undefined;
     const allowNeedsReview = Boolean(req.body?.allowNeedsReview);
     const excludeErrors = Boolean(req.body?.excludeErrors);
 
@@ -1023,6 +1718,10 @@ app.post('/api/clients/:clientId/exports/busy', requireAuth, async (req: AuthReq
     if (batchId) targetInvoices = targetInvoices.filter((i) => i.batchId === batchId);
     if (financialYear) targetInvoices = targetInvoices.filter((i) => i.financialYear === financialYear);
     if (returnPeriod) targetInvoices = targetInvoices.filter((i) => i.returnPeriod === returnPeriod);
+    if (invoiceIds && invoiceIds.length > 0) {
+      const idSet = new Set(invoiceIds);
+      targetInvoices = targetInvoices.filter((i) => idSet.has(i.id));
+    }
 
     if (excludeErrors) {
       targetInvoices = targetInvoices.filter((i) => i.reviewStatus !== 'Error');
@@ -1098,6 +1797,918 @@ app.get(
     } catch (err) {
       console.error('Download export error:', err);
       res.status(500).json({ error: 'Failed to download export file.' });
+    }
+  }
+);
+
+// ---------------------------------------------------------------------------
+// Module D1: Dedicated Credit & Debit Note PDF Extraction & Management
+// ---------------------------------------------------------------------------
+
+const VERIFIED_NOTE_BATCH_RETRY_BLOCKED_MESSAGE =
+  'Cannot retry this Credit/Debit Note batch because it contains verified notes. Verified notes are protected from overwrite.';
+
+async function handleNotePdfBatchProcessing(params: {
+  client: ClientRecord;
+  userId: string;
+  category: 'credit_note' | 'debit_note';
+  financialYear: string;
+  returnPeriod: string;
+  originalFilename: string;
+  pdfBuffer: Buffer;
+  existingBatchId?: string;
+  jobId?: string;
+  noteProcessor?: typeof processNotePdfBatchWithGemini;
+}) {
+  const now = new Date().toISOString();
+  const batchId = params.existingBatchId || crypto.randomUUID();
+  const expectedNoteType: CreditDebitNoteType =
+    params.category === 'debit_note' ? 'Debit Note' : 'Credit Note';
+
+  updateExtractionJob(params.jobId, {
+    clientId: params.client.id,
+    category: params.category,
+    filename: params.originalFilename,
+    batchId,
+    status: 'uploading',
+    stage: `Saving ${expectedNoteType} PDF to persistent storage...`,
+    completedPages: 0,
+    totalPages: 0,
+  });
+
+  if (params.existingBatchId) {
+    await updateDb((state) => {
+      const existing = state.batches.find(
+        (b) => b.id === batchId && b.clientId === params.client.id
+      );
+      if (!existing) throw new Error('BATCH_NOT_FOUND');
+      if (existing.status === 'processing') throw new Error('BATCH_ALREADY_PROCESSING');
+      const hasVerifiedNotes = (state.creditDebitNotes || []).some(
+        (n) => n.batchId === batchId && n.clientId === params.client.id && n.humanVerified === true
+      );
+      if (hasVerifiedNotes) throw new Error('BATCH_HAS_VERIFIED_NOTES');
+      existing.status = 'processing';
+      existing.processedPages = 0;
+      existing.processingStage = `Retrying ${expectedNoteType} extraction...`;
+      delete existing.errorMessage;
+      existing.updatedAt = now;
+    });
+  } else {
+    const safeClientUploadDir = resolveSafeStoragePath(UPLOADS_DIR, params.client.id);
+    await fs.mkdir(safeClientUploadDir, { recursive: true });
+    const storedName = `${batchId}_${sanitizeFilename(params.originalFilename)}`;
+    const fullPdfPath = resolveSafeStoragePath(safeClientUploadDir, storedName);
+    await fs.writeFile(fullPdfPath, params.pdfBuffer);
+    const relativeStoredPath = path.relative(UPLOADS_DIR, fullPdfPath);
+
+    const initialBatch: DocumentBatch = {
+      id: batchId,
+      clientId: params.client.id,
+      category: params.category,
+      financialYear: params.financialYear,
+      returnPeriod: params.returnPeriod,
+      originalFilename: params.originalFilename,
+      storedFilePath: relativeStoredPath,
+      fileSizeBytes: params.pdfBuffer.length,
+      pageCount: 0,
+      processedPages: 0,
+      processingStage: `Reading ${expectedNoteType} PDF pages...`,
+      status: 'processing',
+      invoiceCount: 0,
+      uploadedBy: params.userId,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await updateDb((state) => {
+      state.batches.push(initialBatch);
+    });
+  }
+
+  try {
+    const dbSnapshot = await readDb();
+    const existingClientNotes = (dbSnapshot.creditDebitNotes || []).filter(
+      (n) =>
+        n.clientId === params.client.id &&
+        n.financialYear === params.financialYear &&
+        n.batchId !== batchId
+    );
+
+    const runProcessor = params.noteProcessor || processNotePdfBatchWithGemini;
+    const { pageCount, notes, warnings } = await runProcessor({
+      pdfBuffer: params.pdfBuffer,
+      batchId,
+      clientId: params.client.id,
+      clientName: params.client.name,
+      clientGstin: params.client.gstin,
+      expectedNoteType,
+      financialYear: params.financialYear,
+      returnPeriod: params.returnPeriod,
+      existingClientNotes,
+      onProgress: (prog) => {
+        updateExtractionJob(params.jobId, {
+          clientId: params.client.id,
+          category: params.category,
+          filename: params.originalFilename,
+          batchId,
+          status: prog.status,
+          stage: prog.stage,
+          completedPages: prog.completedPages,
+          totalPages: prog.totalPages,
+        });
+      },
+    });
+
+    updateExtractionJob(params.jobId, {
+      clientId: params.client.id,
+      category: params.category,
+      filename: params.originalFilename,
+      batchId,
+      status: 'saving',
+      stage: `Saving ${notes.length} extracted ${expectedNoteType}(s) to database...`,
+      completedPages: pageCount,
+      totalPages: pageCount,
+    });
+
+    const completedBatch = await updateDb((state) => {
+      const b = state.batches.find((item) => item.id === batchId);
+      if (b) {
+        b.pageCount = pageCount;
+        b.processedPages = pageCount;
+        b.processingStage = 'Completed';
+        b.invoiceCount = notes.length;
+        b.status = 'completed';
+        delete b.errorMessage;
+        b.updatedAt = new Date().toISOString();
+      }
+      state.creditDebitNotes = (state.creditDebitNotes || []).filter(
+        (n) => n.batchId !== batchId || n.humanVerified === true
+      );
+      state.creditDebitNotes.push(...notes);
+      const updatedAll = detectDuplicateNotesInList(
+        state.creditDebitNotes.filter((n) => n.clientId === params.client.id)
+      );
+      const updatedMap = new Map(updatedAll.map((n) => [n.id, n]));
+      state.creditDebitNotes = state.creditDebitNotes.map((n) => updatedMap.get(n.id) || n);
+      return b!;
+    });
+
+    updateExtractionJob(params.jobId, {
+      clientId: params.client.id,
+      category: params.category,
+      filename: params.originalFilename,
+      batchId,
+      status: 'completed',
+      stage: `Completed — ${notes.length} ${expectedNoteType}(s) extracted across ${pageCount} page(s).`,
+      completedPages: pageCount,
+      totalPages: pageCount,
+      extractedCount: notes.length,
+    });
+
+    return { batch: completedBatch, notes, warnings };
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      (err.message === 'BATCH_NOT_FOUND' ||
+        err.message === 'BATCH_ALREADY_PROCESSING' ||
+        err.message === 'BATCH_HAS_VERIFIED_NOTES')
+    ) {
+      throw err;
+    }
+    const friendlyMsg = formatFriendlyGeminiError(
+      err instanceof Error && err.cause ? err.cause : err
+    );
+    await updateDb((state) => {
+      const b = state.batches.find((item) => item.id === batchId);
+      if (b) {
+        b.status = 'failed';
+        b.processingStage = 'Failed';
+        b.errorMessage = friendlyMsg;
+        b.updatedAt = new Date().toISOString();
+      }
+      state.creditDebitNotes = (state.creditDebitNotes || []).filter(
+        (n) => n.batchId !== batchId || n.humanVerified === true
+      );
+    });
+    updateExtractionJob(params.jobId, {
+      clientId: params.client.id,
+      category: params.category,
+      filename: params.originalFilename,
+      batchId,
+      status: 'failed',
+      stage: 'Extraction failed — uploaded PDF preserved for retry.',
+      error: friendlyMsg,
+    });
+    throw err;
+  }
+}
+
+app.get('/api/clients/:clientId/notes', requireAuth, async (req: AuthRequest, res) => {
+  const clientId = assertClientAccess(req, res);
+  if (!clientId) return;
+
+  try {
+    const db = await readDb();
+    let list = (db.creditDebitNotes || []).filter((n) => n.clientId === clientId);
+    if (req.query.noteType) list = list.filter((n) => n.noteType === String(req.query.noteType));
+    if (req.query.financialYear) {
+      list = list.filter((n) => n.financialYear === String(req.query.financialYear));
+    }
+    if (req.query.returnPeriod) {
+      list = list.filter((n) => n.returnPeriod === String(req.query.returnPeriod));
+    }
+    if (req.query.reviewStatus) {
+      list = list.filter((n) => n.reviewStatus === String(req.query.reviewStatus));
+    }
+    list.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.pageStart - b.pageStart);
+    res.json({ notes: list });
+  } catch (err) {
+    console.error('List notes error:', err);
+    res.status(500).json({ error: 'Failed to fetch Credit/Debit Notes.' });
+  }
+});
+
+app.post(
+  '/api/clients/:clientId/notes/upload',
+  requireAuth,
+  singlePdfUploadMiddleware,
+  async (req: AuthRequest, res) => {
+    const clientId = assertClientAccess(req, res);
+    if (!clientId) {
+      await safeUnlinkTempFile(req.file?.path);
+      return;
+    }
+
+    const file = req.file;
+    try {
+      if (!file) {
+        res.status(400).json({ error: 'PDF file is required.' });
+        return;
+      }
+      if (file.size > MAX_PDF_UPLOAD_BYTES) {
+        await safeUnlinkTempFile(file.path);
+        res.status(413).json({
+          error: `PDF file exceeds the maximum allowed upload size of ${MAX_PDF_UPLOAD_MB} MB (${MAX_PDF_UPLOAD_BYTES.toLocaleString()} bytes).`,
+        });
+        return;
+      }
+      const isActualPdf = await validateUploadedPdfFileMagicBytes(file.path);
+      if (!isActualPdf) {
+        await safeUnlinkTempFile(file.path);
+        res.status(400).json({
+          error: 'Invalid file type: uploaded file is not a valid PDF document (missing %PDF- signature).',
+        });
+        return;
+      }
+
+      const categoryRaw = String(req.body?.category || '').toLowerCase();
+      if (categoryRaw !== 'credit_note' && categoryRaw !== 'debit_note') {
+        await safeUnlinkTempFile(file.path);
+        res.status(400).json({ error: 'Category must be "credit_note" or "debit_note".' });
+        return;
+      }
+
+      const db = await readDb();
+      const client = db.clients.find((c) => c.id === clientId);
+      if (!client) {
+        await safeUnlinkTempFile(file.path);
+        res.status(404).json({ error: 'Client not found.' });
+        return;
+      }
+
+      const financialYear = String(req.body?.financialYear || client.defaultFinancialYear).trim();
+      const returnPeriod = String(req.body?.returnPeriod || client.defaultReturnPeriod).trim();
+      const jobId = req.body?.jobId ? String(req.body.jobId).trim() : undefined;
+      const pdfBuffer = await fs.readFile(file.path);
+      await safeUnlinkTempFile(file.path);
+
+      const result = await handleNotePdfBatchProcessing({
+        client,
+        userId: req.user!.id,
+        category: categoryRaw,
+        financialYear,
+        returnPeriod,
+        originalFilename: file.originalname,
+        pdfBuffer,
+        jobId,
+        noteProcessor: req.app.locals.noteProcessor as typeof processNotePdfBatchWithGemini | undefined,
+      });
+
+      res.status(201).json(result);
+    } catch (err) {
+      await safeUnlinkTempFile(file?.path);
+      console.error('Upload note batch error:', err);
+      const { status, error } = getExtractionHttpError(err);
+      res.status(status).json({ error });
+    }
+  }
+);
+
+app.post(
+  '/api/clients/:clientId/notes/batches/:batchId/retry',
+  requireAuth,
+  async (req: AuthRequest, res) => {
+    const clientId = assertClientAccess(req, res);
+    if (!clientId) return;
+
+    try {
+      const batchId = String(req.params.batchId || '').trim();
+      const db = await readDb();
+      const client = db.clients.find((c) => c.id === clientId);
+      if (!client) {
+        res.status(404).json({ error: 'Client not found.' });
+        return;
+      }
+      const batch = db.batches.find(
+        (b) =>
+          b.id === batchId &&
+          b.clientId === clientId &&
+          (b.category === 'credit_note' || b.category === 'debit_note')
+      );
+      if (!batch) {
+        res.status(404).json({ error: 'Credit/Debit Note batch not found.' });
+        return;
+      }
+      if (batch.status === 'processing') {
+        res.status(409).json({ error: 'This batch is already being processed.' });
+        return;
+      }
+      const hasVerifiedNotes = (db.creditDebitNotes || []).some(
+        (n) => n.batchId === batch.id && n.clientId === clientId && n.humanVerified === true
+      );
+      if (hasVerifiedNotes) {
+        res.status(409).json({ error: VERIFIED_NOTE_BATCH_RETRY_BLOCKED_MESSAGE });
+        return;
+      }
+      if (batch.status !== 'failed') {
+        res.status(409).json({ error: 'Only failed batches can be retried.' });
+        return;
+      }
+
+      const fullPath = resolveSafeStoragePath(UPLOADS_DIR, batch.storedFilePath);
+      if (!fsSync.existsSync(fullPath)) {
+        res.status(404).json({ error: 'Preserved source PDF file could not be found on disk.' });
+        return;
+      }
+      const pdfBuffer = await fs.readFile(fullPath);
+      const jobId = req.body?.jobId ? String(req.body.jobId).trim() : undefined;
+
+      const result = await handleNotePdfBatchProcessing({
+        existingBatchId: batch.id,
+        client,
+        userId: req.user!.id,
+        category: batch.category as 'credit_note' | 'debit_note',
+        financialYear: batch.financialYear,
+        returnPeriod: batch.returnPeriod,
+        originalFilename: batch.originalFilename,
+        pdfBuffer,
+        jobId,
+        noteProcessor: req.app.locals.noteProcessor as typeof processNotePdfBatchWithGemini | undefined,
+      });
+
+      res.json(result);
+    } catch (err) {
+      if (err instanceof Error && err.message === 'BATCH_HAS_VERIFIED_NOTES') {
+        res.status(409).json({ error: VERIFIED_NOTE_BATCH_RETRY_BLOCKED_MESSAGE });
+        return;
+      }
+      console.error('Retry note batch error:', err);
+      const { status, error } = getExtractionHttpError(err);
+      res.status(status).json({ error });
+    }
+  }
+);
+
+app.patch('/api/clients/:clientId/notes/:noteId', requireAuth, async (req: AuthRequest, res) => {
+  const clientId = assertClientAccess(req, res);
+  if (!clientId) return;
+
+  try {
+    const noteId = String(req.params.noteId);
+    const body = req.body as Partial<CreditDebitNoteRecord>;
+
+    const updated = await updateDb((state) => {
+      const idx = (state.creditDebitNotes || []).findIndex(
+        (n) => n.id === noteId && n.clientId === clientId
+      );
+      if (idx === -1) return null;
+
+      const existing = state.creditDebitNotes[idx];
+      const merged: CreditDebitNoteRecord = {
+        ...existing,
+        noteType: body.noteType ?? existing.noteType,
+        noteNumber: body.noteNumber !== undefined ? String(body.noteNumber) : existing.noteNumber,
+        noteDate: body.noteDate !== undefined ? String(body.noteDate) : existing.noteDate,
+        originalInvoiceNumber:
+          body.originalInvoiceNumber !== undefined
+            ? String(body.originalInvoiceNumber)
+            : existing.originalInvoiceNumber,
+        originalInvoiceDate:
+          body.originalInvoiceDate !== undefined
+            ? String(body.originalInvoiceDate)
+            : existing.originalInvoiceDate,
+        noteReason: body.noteReason !== undefined ? String(body.noteReason) : existing.noteReason,
+        supplierName: body.supplierName !== undefined ? String(body.supplierName) : existing.supplierName,
+        supplierGstin:
+          body.supplierGstin !== undefined ? String(body.supplierGstin) : existing.supplierGstin,
+        receiverName: body.receiverName !== undefined ? String(body.receiverName) : existing.receiverName,
+        receiverGstin:
+          body.receiverGstin !== undefined ? String(body.receiverGstin) : existing.receiverGstin,
+        placeOfSupply:
+          body.placeOfSupply !== undefined ? String(body.placeOfSupply) : existing.placeOfSupply,
+        supplyClassification: body.supplyClassification ?? existing.supplyClassification,
+        taxTreatment: body.taxTreatment ?? existing.taxTreatment,
+        reverseCharge:
+          body.reverseCharge !== undefined ? Boolean(body.reverseCharge) : existing.reverseCharge,
+        preGst: body.preGst !== undefined ? Boolean(body.preGst) : existing.preGst,
+        additionalCharges:
+          body.additionalCharges !== undefined
+            ? String(body.additionalCharges)
+            : existing.additionalCharges,
+        discountTotal:
+          body.discountTotal !== undefined ? String(body.discountTotal) : existing.discountTotal,
+        roundOff: body.roundOff !== undefined ? String(body.roundOff) : existing.roundOff,
+        aiNoteTotal: body.aiNoteTotal !== undefined ? String(body.aiNoteTotal) : existing.aiNoteTotal,
+        items: Array.isArray(body.items) ? body.items : existing.items,
+        humanVerified:
+          body.humanVerified !== undefined ? Boolean(body.humanVerified) : existing.humanVerified,
+        notes: body.notes !== undefined ? String(body.notes) : existing.notes,
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (merged.humanVerified) {
+        merged.verifiedBy = req.user!.id;
+        merged.verifiedAt = new Date().toISOString();
+      }
+
+      const tolerance = Number(state.settings.defaultRoundOffTolerance || 1.0);
+      const recalculated = recalculateAndValidateNote(merged, { roundOffTolerance: tolerance });
+      state.creditDebitNotes[idx] = recalculated;
+
+      const sameClient = detectDuplicateNotesInList(
+        state.creditDebitNotes.filter((n) => n.clientId === clientId)
+      );
+      const dupMap = new Map(sameClient.map((n) => [n.id, n]));
+      state.creditDebitNotes = state.creditDebitNotes.map((n) => dupMap.get(n.id) || n);
+
+      return state.creditDebitNotes.find((n) => n.id === noteId) || recalculated;
+    });
+
+    if (!updated) {
+      res.status(404).json({ error: 'Credit/Debit Note not found.' });
+      return;
+    }
+    res.json({ note: updated });
+  } catch (err) {
+    console.error('Update note error:', err);
+    res.status(500).json({ error: 'Failed to update Credit/Debit Note.' });
+  }
+});
+
+app.post('/api/clients/:clientId/notes/verify-clean', requireAuth, async (req: AuthRequest, res) => {
+  const clientId = assertClientAccess(req, res);
+  if (!clientId) return;
+
+  try {
+    const noteType = req.body?.noteType ? String(req.body.noteType) : undefined;
+    const count = await updateDb((state) => {
+      let verifiedCount = 0;
+      const now = new Date().toISOString();
+      state.creditDebitNotes = (state.creditDebitNotes || []).map((n) => {
+        if (n.clientId !== clientId) return n;
+        if (noteType && n.noteType !== noteType) return n;
+        if (n.reviewStatus === 'Error') return n;
+        if (n.reviewStatus === 'Needs Review') {
+          verifiedCount++;
+          return recalculateAndValidateNote({
+            ...n,
+            humanVerified: true,
+            verifiedBy: req.user!.id,
+            verifiedAt: now,
+            updatedAt: now,
+          });
+        }
+        return n;
+      });
+      return verifiedCount;
+    });
+    res.json({ verifiedCount: count });
+  } catch (err) {
+    console.error('Bulk verify notes error:', err);
+    res.status(500).json({ error: 'Failed to verify Credit/Debit Notes.' });
+  }
+});
+
+app.delete('/api/clients/:clientId/notes/:noteId', requireAuth, async (req: AuthRequest, res) => {
+  const clientId = assertClientAccess(req, res);
+  if (!clientId) return;
+
+  try {
+    const noteId = String(req.params.noteId);
+    const removed = await updateDb((state) => {
+      const target = (state.creditDebitNotes || []).find(
+        (n) => n.id === noteId && n.clientId === clientId
+      );
+      if (!target) return false;
+      state.creditDebitNotes = state.creditDebitNotes.filter((n) => n.id !== noteId);
+      const sameClient = detectDuplicateNotesInList(
+        state.creditDebitNotes.filter((n) => n.clientId === clientId)
+      );
+      const dupMap = new Map(sameClient.map((n) => [n.id, n]));
+      state.creditDebitNotes = state.creditDebitNotes.map((n) => dupMap.get(n.id) || n);
+      return true;
+    });
+
+    if (!removed) {
+      res.status(404).json({ error: 'Credit/Debit Note not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Delete note error:', err);
+    res.status(500).json({ error: 'Failed to delete Credit/Debit Note.' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Module D2: GSTR-1 Official Template Management (Master Admin Only)
+// ---------------------------------------------------------------------------
+
+app.get('/api/gstr1/active-template', requireAuth, async (_req, res) => {
+  try {
+    const db = await readDb();
+    const active = (db.gstr1Templates || []).find((t) => t.status === 'active') || null;
+    res.json({
+      activeTemplate: active,
+      rules: db.settings.gstr1Rules || DEFAULT_GSTR1_RULES,
+    });
+  } catch (err) {
+    console.error('Get active GSTR-1 template error:', err);
+    res.status(500).json({ error: 'Failed to check active GSTR-1 template.' });
+  }
+});
+
+app.get('/api/admin/gstr1/templates', requireAuth, requireAdmin, async (_req, res) => {
+  try {
+    const db = await readDb();
+    const templates = [...(db.gstr1Templates || [])].sort((a, b) =>
+      b.uploadedAt.localeCompare(a.uploadedAt)
+    );
+    res.json({
+      templates,
+      rules: db.settings.gstr1Rules || DEFAULT_GSTR1_RULES,
+    });
+  } catch (err) {
+    console.error('List GSTR-1 templates error:', err);
+    res.status(500).json({ error: 'Failed to list GSTR-1 templates.' });
+  }
+});
+
+app.post(
+  '/api/admin/gstr1/templates/upload',
+  requireAuth,
+  requireAdmin,
+  uploadMemory.single('file'),
+  async (req: AuthRequest, res) => {
+    try {
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({ error: 'Official GSTR-1 .xlsx template file is required.' });
+        return;
+      }
+      if (!file.originalname.toLowerCase().endsWith('.xlsx')) {
+        res.status(400).json({ error: 'Only official .xlsx Excel workbook templates are accepted.' });
+        return;
+      }
+
+      const validation = await validateGstr1TemplateBuffer(file.buffer, file.originalname);
+      if (!validation.valid) {
+        res.status(400).json({
+          error: 'Uploaded workbook failed official GSTR-1 template validation.',
+          validationErrors: validation.errors,
+          allSheetNames: validation.allSheetNames,
+        });
+        return;
+      }
+
+      const templateId = crypto.randomUUID();
+      const versionLabel =
+        String(req.body?.version || '').trim() || validation.detectedVersion || 'V2.0';
+      const activateNow = String(req.body?.activate ?? 'true') !== 'false';
+
+      const { storedFilePath } = await saveGstr1TemplateFile({
+        templateId,
+        originalFilename: file.originalname,
+        buffer: file.buffer,
+      });
+
+      const now = new Date().toISOString();
+      const created: Gstr1TemplateRecord = {
+        id: templateId,
+        filename: file.originalname,
+        version: versionLabel,
+        storedFilePath,
+        fileSizeBytes: file.buffer.length,
+        status: activateNow ? 'active' : 'inactive',
+        validatedSheets: validation.validatedSheets,
+        validationSummary: {
+          allSheetNames: validation.allSheetNames,
+          warnings: validation.warnings,
+        },
+        uploadedBy: req.user!.id,
+        uploadedAt: now,
+        ...(activateNow ? { activatedAt: now } : {}),
+      };
+
+      await updateDb((state) => {
+        if (!Array.isArray(state.gstr1Templates)) state.gstr1Templates = [];
+        if (activateNow) {
+          for (const existing of state.gstr1Templates) {
+            if (existing.status === 'active') {
+              existing.status = 'inactive';
+              existing.deactivatedAt = now;
+            }
+          }
+        }
+        state.gstr1Templates.push(created);
+      });
+
+      res.status(201).json({
+        template: created,
+        warnings: validation.warnings,
+      });
+    } catch (err) {
+      console.error('Upload GSTR-1 template error:', err);
+      res.status(500).json({ error: 'Failed to upload and validate GSTR-1 template.' });
+    }
+  }
+);
+
+app.post(
+  '/api/admin/gstr1/templates/:templateId/activate',
+  requireAuth,
+  requireAdmin,
+  async (req: AuthRequest, res) => {
+    try {
+      const templateId = String(req.params.templateId || '').trim();
+      const now = new Date().toISOString();
+
+      const activated = await updateDb((state) => {
+        const target = (state.gstr1Templates || []).find((t) => t.id === templateId);
+        if (!target) return null;
+        for (const t of state.gstr1Templates) {
+          if (t.id === templateId) {
+            t.status = 'active';
+            t.activatedAt = now;
+            delete t.deactivatedAt;
+          } else if (t.status === 'active') {
+            t.status = 'inactive';
+            t.deactivatedAt = now;
+          }
+        }
+        return target;
+      });
+
+      if (!activated) {
+        res.status(404).json({ error: 'GSTR-1 template version not found.' });
+        return;
+      }
+      res.json({ template: activated });
+    } catch (err) {
+      console.error('Activate GSTR-1 template error:', err);
+      res.status(500).json({ error: 'Failed to activate GSTR-1 template.' });
+    }
+  }
+);
+
+app.post(
+  '/api/admin/gstr1/templates/:templateId/deactivate',
+  requireAuth,
+  requireAdmin,
+  async (req: AuthRequest, res) => {
+    try {
+      const templateId = String(req.params.templateId || '').trim();
+      const now = new Date().toISOString();
+
+      const updated = await updateDb((state) => {
+        const target = (state.gstr1Templates || []).find((t) => t.id === templateId);
+        if (!target) return null;
+        target.status = 'inactive';
+        target.deactivatedAt = now;
+        return target;
+      });
+
+      if (!updated) {
+        res.status(404).json({ error: 'GSTR-1 template version not found.' });
+        return;
+      }
+      res.json({ template: updated });
+    } catch (err) {
+      console.error('Deactivate GSTR-1 template error:', err);
+      res.status(500).json({ error: 'Failed to deactivate GSTR-1 template.' });
+    }
+  }
+);
+
+app.get(
+  '/api/admin/gstr1/templates/:templateId/download',
+  requireAuth,
+  requireAdmin,
+  async (req: AuthRequest, res) => {
+    try {
+      const db = await readDb();
+      const tpl = (db.gstr1Templates || []).find((t) => t.id === req.params.templateId);
+      if (!tpl) {
+        res.status(404).json({ error: 'GSTR-1 template not found.' });
+        return;
+      }
+      const fullPath = resolveSafeStoragePath(TEMPLATES_DIR, tpl.storedFilePath);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${sanitizeFilename(tpl.filename)}"`);
+      res.sendFile(fullPath);
+    } catch (err) {
+      console.error('Download GSTR-1 template error:', err);
+      res.status(500).json({ error: 'Failed to download template file.' });
+    }
+  }
+);
+
+// ---------------------------------------------------------------------------
+// Module D3: Client GSTR-1 Pre-Export Validation, Conversion & History
+// ---------------------------------------------------------------------------
+
+app.get('/api/clients/:clientId/gstr1/exports', requireAuth, async (req: AuthRequest, res) => {
+  const clientId = assertClientAccess(req, res);
+  if (!clientId) return;
+
+  try {
+    const db = await readDb();
+    const exportsList = (db.gstr1Exports || [])
+      .filter((e) => e.clientId === clientId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    res.json({ exports: exportsList });
+  } catch (err) {
+    console.error('List GSTR-1 exports error:', err);
+    res.status(500).json({ error: 'Failed to load GSTR-1 export history.' });
+  }
+});
+
+app.post('/api/clients/:clientId/gstr1/preview', requireAuth, async (req: AuthRequest, res) => {
+  const clientId = assertClientAccess(req, res);
+  if (!clientId) return;
+
+  try {
+    const financialYear = req.body?.financialYear ? String(req.body.financialYear).trim() : undefined;
+    const returnPeriod = req.body?.returnPeriod ? String(req.body.returnPeriod).trim() : undefined;
+
+    const db = await readDb();
+    const client = db.clients.find((c) => c.id === clientId);
+    if (!client) {
+      res.status(404).json({ error: 'Client not found.' });
+      return;
+    }
+
+    let salesInvoices = db.invoices.filter((i) => i.clientId === clientId && i.category === 'sales');
+    let notes = (db.creditDebitNotes || []).filter((n) => n.clientId === clientId);
+
+    if (financialYear) {
+      salesInvoices = salesInvoices.filter((i) => i.financialYear === financialYear);
+      notes = notes.filter((n) => n.financialYear === financialYear);
+    }
+    if (returnPeriod) {
+      salesInvoices = salesInvoices.filter((i) => i.returnPeriod === returnPeriod);
+      notes = notes.filter((n) => n.returnPeriod === returnPeriod);
+    }
+
+    const activeTemplate = (db.gstr1Templates || []).find((t) => t.status === 'active') || null;
+    const tolerance = Number(db.settings.defaultRoundOffTolerance || 1.0);
+
+    const prepared = previewAndValidateGstr1({
+      client,
+      salesInvoices,
+      creditDebitNotes: notes,
+      activeTemplate,
+      rules: db.settings.gstr1Rules || DEFAULT_GSTR1_RULES,
+      roundOffTolerance: tolerance,
+    });
+
+    res.json({
+      activeTemplate,
+      summary: prepared.summary,
+    });
+  } catch (err) {
+    console.error('GSTR-1 preview error:', err);
+    res.status(500).json({ error: 'Failed to run GSTR-1 pre-export validation.' });
+  }
+});
+
+app.post('/api/clients/:clientId/gstr1/export', requireAuth, async (req: AuthRequest, res) => {
+  const clientId = assertClientAccess(req, res);
+  if (!clientId) return;
+
+  try {
+    const financialYear = req.body?.financialYear ? String(req.body.financialYear).trim() : undefined;
+    const returnPeriod = req.body?.returnPeriod ? String(req.body.returnPeriod).trim() : undefined;
+
+    const db = await readDb();
+    const client = db.clients.find((c) => c.id === clientId);
+    if (!client) {
+      res.status(404).json({ error: 'Client not found.' });
+      return;
+    }
+
+    const activeTemplate = (db.gstr1Templates || []).find((t) => t.status === 'active');
+    if (!activeTemplate) {
+      res.status(400).json({
+        error:
+          'No active official GSTR-1 Excel template is configured. Ask Master Admin to upload and activate the official template first.',
+      });
+      return;
+    }
+
+    let salesInvoices = db.invoices.filter((i) => i.clientId === clientId && i.category === 'sales');
+    let notes = (db.creditDebitNotes || []).filter((n) => n.clientId === clientId);
+
+    if (financialYear) {
+      salesInvoices = salesInvoices.filter((i) => i.financialYear === financialYear);
+      notes = notes.filter((n) => n.financialYear === financialYear);
+    }
+    if (returnPeriod) {
+      salesInvoices = salesInvoices.filter((i) => i.returnPeriod === returnPeriod);
+      notes = notes.filter((n) => n.returnPeriod === returnPeriod);
+    }
+
+    const fyLabel = financialYear || salesInvoices[0]?.financialYear || notes[0]?.financialYear || client.defaultFinancialYear;
+    const rpLabel = returnPeriod || salesInvoices[0]?.returnPeriod || notes[0]?.returnPeriod || client.defaultReturnPeriod;
+    const tolerance = Number(db.settings.defaultRoundOffTolerance || 1.0);
+
+    const { exportId, filename, storedFilePath, prepared } = await generateAndSaveGstr1Excel({
+      client,
+      financialYear: fyLabel,
+      returnPeriod: rpLabel,
+      salesInvoices,
+      creditDebitNotes: notes,
+      activeTemplate,
+      rules: db.settings.gstr1Rules || DEFAULT_GSTR1_RULES,
+      roundOffTolerance: tolerance,
+    });
+
+    const record: Gstr1ExportRecord = {
+      id: exportId,
+      clientId,
+      financialYear: fyLabel,
+      returnPeriod: rpLabel,
+      templateId: activeTemplate.id,
+      templateVersion: activeTemplate.version,
+      filename,
+      storedFilePath,
+      summary: prepared.summary,
+      generatedBy: req.user!.id,
+      createdAt: new Date().toISOString(),
+    };
+
+    await updateDb((state) => {
+      if (!Array.isArray(state.gstr1Exports)) state.gstr1Exports = [];
+      state.gstr1Exports.push(record);
+    });
+
+    res.status(201).json({ exportRecord: record });
+  } catch (err) {
+    console.error('GSTR-1 export error:', err);
+    const msg = err instanceof Error ? err.message : 'Failed to generate GSTR-1 Excel workbook.';
+    res.status(400).json({ error: msg });
+  }
+});
+
+app.get(
+  '/api/clients/:clientId/gstr1/exports/:exportId/download',
+  requireAuth,
+  async (req: AuthRequest, res) => {
+    const clientId = assertClientAccess(req, res);
+    if (!clientId) return;
+
+    try {
+      const db = await readDb();
+      const exp = (db.gstr1Exports || []).find(
+        (e) => e.id === req.params.exportId && e.clientId === clientId
+      );
+      if (!exp) {
+        res.status(404).json({ error: 'GSTR-1 export file not found.' });
+        return;
+      }
+      const fullPath = resolveSafeStoragePath(EXPORTS_DIR, exp.storedFilePath);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${sanitizeFilename(exp.filename)}"`);
+      res.sendFile(fullPath);
+    } catch (err) {
+      console.error('Download GSTR-1 export error:', err);
+      res.status(500).json({ error: 'Failed to download GSTR-1 export file.' });
     }
   }
 );

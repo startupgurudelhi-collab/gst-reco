@@ -1,0 +1,1375 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import type { AddressInfo } from 'node:net';
+import ExcelJS from 'exceljs';
+import type {
+  ClientRecord,
+  CreditDebitNoteRecord,
+  DocumentBatch,
+  ExtractedInvoice,
+  Gstr1ExportRecord,
+  Gstr1TemplateRecord,
+  UserRecord,
+} from '../src/shared/types.ts';
+import {
+  classifyCreditDebitNoteForGstr1,
+  classifySalesInvoiceForGstr1,
+  DEFAULT_GSTR1_RULES,
+  formatDateGstr1,
+  normalizeUqcForGstr1,
+  recalculateAndValidateNote,
+  resolveGstr1PlaceOfSupply,
+} from '../src/shared/gstr1Rules.ts';
+import { recalculateAndValidateInvoice } from '../src/shared/gstValidator.ts';
+
+/**
+ * Builds a realistic mock Official GSTN GSTR-1 Excel Workbook Template (V2.0 structure)
+ * complete with Row 1-3 summary titles & formulas, styled Row 4 official headers,
+ * and untouched extra worksheets (b2ba, exp, at, exemp) to verify strict template preservation.
+ */
+async function buildMockOfficialGstr1TemplateBuffer(versionMarker = 'V2.0'): Promise<Buffer> {
+  const wb = new ExcelJS.Workbook();
+  wb.creator = `GSTN Official Template ${versionMarker}`;
+
+  const styleHeaderRow = (ws: ExcelJS.Worksheet, headers: string[]) => {
+    const r4 = ws.getRow(4);
+    headers.forEach((h, idx) => {
+      const cell = r4.getCell(idx + 1);
+      cell.value = h;
+      cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FF1F4E78' },
+      };
+    });
+  };
+
+  // 1. b2b,sez,de
+  const b2b = wb.addWorksheet('b2b,sez,de');
+  b2b.getCell('A1').value = `Summary For B2B, SEZ, DE (4A, 4B, 6B, 6C) - ${versionMarker}`;
+  b2b.getCell('A2').value = 'No. of Recipients';
+  b2b.getCell('E2').value = 'Total Invoice Value';
+  b2b.getCell('L2').value = 'Total Taxable Value';
+  b2b.getCell('E3').value = { formula: 'SUM(E5:E1000)', result: 0 };
+  b2b.getCell('L3').value = { formula: 'SUM(L5:L1000)', result: 0 };
+  styleHeaderRow(b2b, [
+    'GSTIN/UIN of Recipient',
+    'Receiver Name',
+    'Invoice Number',
+    'Invoice date',
+    'Invoice Value',
+    'Place Of Supply',
+    'Reverse Charge',
+    'Applicable % of Tax Rate',
+    'Invoice Type',
+    'E-Commerce GSTIN',
+    'Rate',
+    'Taxable Value',
+    'Cess Amount',
+  ]);
+
+  // 2. b2cl
+  const b2cl = wb.addWorksheet('b2cl');
+  b2cl.getCell('A1').value = `Summary For B2CL(5) - ${versionMarker}`;
+  b2cl.getCell('C3').value = { formula: 'SUM(C5:C1000)', result: 0 };
+  b2cl.getCell('G3').value = { formula: 'SUM(G5:G1000)', result: 0 };
+  styleHeaderRow(b2cl, [
+    'Invoice Number',
+    'Invoice date',
+    'Invoice Value',
+    'Place Of Supply',
+    'Applicable % of Tax Rate',
+    'Rate',
+    'Taxable Value',
+    'Cess Amount',
+    'E-Commerce GSTIN',
+  ]);
+
+  // 3. b2cs
+  const b2cs = wb.addWorksheet('b2cs');
+  b2cs.getCell('A1').value = `Summary For B2CS(7) - ${versionMarker}`;
+  b2cs.getCell('E3').value = { formula: 'SUM(E5:E1000)', result: 0 };
+  styleHeaderRow(b2cs, [
+    'Type',
+    'Place Of Supply',
+    'Applicable % of Tax Rate',
+    'Rate',
+    'Taxable Value',
+    'Cess Amount',
+    'E-Commerce GSTIN',
+  ]);
+
+  // 4. cdnr
+  const cdnr = wb.addWorksheet('cdnr');
+  cdnr.getCell('A1').value = `Summary For CDNR(9B) - ${versionMarker}`;
+  cdnr.getCell('I3').value = { formula: 'SUM(I5:I1000)', result: 0 };
+  cdnr.getCell('L3').value = { formula: 'SUM(L5:L1000)', result: 0 };
+  styleHeaderRow(cdnr, [
+    'GSTIN/UIN of Recipient',
+    'Receiver Name',
+    'Note Number',
+    'Note Date',
+    'Note Type',
+    'Place Of Supply',
+    'Reverse Charge',
+    'Note Supply Type',
+    'Note Value',
+    'Applicable % of Tax Rate',
+    'Rate',
+    'Taxable Value',
+    'Cess Amount',
+  ]);
+
+  // 5. cdnur
+  const cdnur = wb.addWorksheet('cdnur');
+  cdnur.getCell('A1').value = `Summary For CDNUR(9B) - ${versionMarker}`;
+  cdnur.getCell('F3').value = { formula: 'SUM(F5:F1000)', result: 0 };
+  cdnur.getCell('I3').value = { formula: 'SUM(I5:I1000)', result: 0 };
+  styleHeaderRow(cdnur, [
+    'UR Type',
+    'Note Number',
+    'Note Date',
+    'Note Type',
+    'Place Of Supply',
+    'Note Value',
+    'Applicable % of Tax Rate',
+    'Rate',
+    'Taxable Value',
+    'Cess Amount',
+  ]);
+
+  // 6. hsn
+  const hsn = wb.addWorksheet('hsn');
+  hsn.getCell('A1').value = `Summary For HSN(12) - ${versionMarker}`;
+  hsn.getCell('E3').value = { formula: 'SUM(E5:E1000)', result: 0 };
+  hsn.getCell('G3').value = { formula: 'SUM(G5:G1000)', result: 0 };
+  styleHeaderRow(hsn, [
+    'HSN',
+    'Description',
+    'UQC',
+    'Total Quantity',
+    'Total Value',
+    'Rate',
+    'Taxable Value',
+    'Integrated Tax Amount',
+    'Central Tax Amount',
+    'State/UT Tax Amount',
+    'Cess Amount',
+  ]);
+
+  // 7. docs
+  const docs = wb.addWorksheet('docs');
+  docs.getCell('A1').value = `Summary of documents issued during the tax period (13) - ${versionMarker}`;
+  docs.getCell('D3').value = { formula: 'SUM(D5:D1000)', result: 0 };
+  styleHeaderRow(docs, [
+    'Nature of Document',
+    'Sr. No. From',
+    'Sr. No. To',
+    'Total Number',
+    'Cancelled',
+  ]);
+
+  // Untouched official extra worksheets (must remain completely preserved & untouched)
+  for (const extraName of ['b2ba', 'exp', 'at', 'exemp']) {
+    const ws = wb.addWorksheet(extraName);
+    ws.getCell('A1').value = `Official Untouched Sheet ${extraName.toUpperCase()} (${versionMarker})`;
+    ws.getCell('B3').value = { formula: 'SUM(B5:B100)', result: 0 };
+    ws.getRow(4).values = ['Sentinel Header 1', 'Sentinel Header 2'];
+  }
+
+  return Buffer.from(await wb.xlsx.writeBuffer());
+}
+
+async function buildInvalidGstr1TemplateBuffer(): Promise<Buffer> {
+  const wb = new ExcelJS.Workbook();
+  const s1 = wb.addWorksheet('Sheet1');
+  s1.addRow(['Random Header 1', 'Random Header 2']);
+  const b2b = wb.addWorksheet('b2b,sez,de');
+  b2b.getRow(4).values = ['GSTIN/UIN of Recipient', 'Invoice Number']; // Missing mandatory columns
+  return Buffer.from(await wb.xlsx.writeBuffer());
+}
+
+function makeSalesInvoice(
+  client: ClientRecord,
+  overrides: Partial<ExtractedInvoice>
+): ExtractedInvoice {
+  const now = '2026-10-15T10:00:00.000Z';
+  const base: ExtractedInvoice = {
+    id: crypto.randomUUID(),
+    batchId: 'batch-sales-1',
+    clientId: client.id,
+    category: 'sales',
+    financialYear: '2026-27',
+    returnPeriod: '10/2026',
+    pageStart: 1,
+    pageEnd: 1,
+    docType: 'Invoice',
+    invoiceNumber: 'INV-001',
+    normalizedInvoiceNo: 'INV001',
+    invoiceDate: '2026-10-05',
+    supplierName: client.name,
+    supplierGstin: client.gstin,
+    receiverName: 'KS EXPORT',
+    receiverGstin: '09AAQFK8058G1ZQ',
+    shipToName: 'KS EXPORT',
+    shipToGstin: '09AAQFK8058G1ZQ',
+    placeOfSupply: '09',
+    taxTreatment: 'inter',
+    reverseCharge: false,
+    additionalCharges: '0.00',
+    discountTotal: '0.00',
+    roundOff: '0.00',
+    aiTaxableTotal: '0.00',
+    aiCgstTotal: '0.00',
+    aiSgstTotal: '0.00',
+    aiIgstTotal: '0.00',
+    aiCessTotal: '0.00',
+    aiInvoiceTotal: '0.00',
+    computedTaxableTotal: '0.00',
+    computedCgstTotal: '0.00',
+    computedSgstTotal: '0.00',
+    computedIgstTotal: '0.00',
+    computedCessTotal: '0.00',
+    computedInvoiceTotal: '0.00',
+    items: [],
+    validationIssues: [],
+    reviewStatus: 'Verified',
+    humanVerified: true,
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+  return recalculateAndValidateInvoice(base);
+}
+
+function makeCreditDebitNote(
+  client: ClientRecord,
+  overrides: Partial<CreditDebitNoteRecord>
+): CreditDebitNoteRecord {
+  const now = '2026-10-15T10:00:00.000Z';
+  const base: CreditDebitNoteRecord = {
+    id: crypto.randomUUID(),
+    batchId: 'batch-note-1',
+    clientId: client.id,
+    noteType: 'Credit Note',
+    financialYear: '2026-27',
+    returnPeriod: '10/2026',
+    pageStart: 1,
+    pageEnd: 1,
+    noteNumber: 'CN-001',
+    normalizedNoteNo: 'CN001',
+    noteDate: '2026-10-12',
+    originalInvoiceNumber: 'ASR-101',
+    originalInvoiceDate: '2026-10-05',
+    noteReason: 'Rate difference',
+    supplierName: client.name,
+    supplierGstin: client.gstin,
+    receiverName: 'KS EXPORT',
+    receiverGstin: '09AAQFK8058G1ZQ',
+    placeOfSupply: '09',
+    supplyClassification: 'auto',
+    taxTreatment: 'inter',
+    reverseCharge: false,
+    preGst: false,
+    additionalCharges: '0.00',
+    discountTotal: '0.00',
+    roundOff: '0.00',
+    aiTaxableTotal: '0.00',
+    aiCgstTotal: '0.00',
+    aiSgstTotal: '0.00',
+    aiIgstTotal: '0.00',
+    aiCessTotal: '0.00',
+    aiNoteTotal: '0.00',
+    computedTaxableTotal: '0.00',
+    computedCgstTotal: '0.00',
+    computedSgstTotal: '0.00',
+    computedIgstTotal: '0.00',
+    computedCessTotal: '0.00',
+    computedNoteTotal: '0.00',
+    items: [],
+    validationIssues: [],
+    reviewStatus: 'Verified',
+    humanVerified: true,
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+  return recalculateAndValidateNote(base);
+}
+
+async function runGstr1ModuleTests() {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'legomark-gstr1-'));
+  const tmpDataDir = path.join(tmpRoot, 'data');
+  const tmpStorageDir = path.join(tmpRoot, 'storage');
+
+  process.env.DATA_DIR = tmpDataDir;
+  process.env.STORAGE_DIR = tmpStorageDir;
+  process.env.DISABLE_AUTO_START = '1';
+  process.env.SUPER_ADMIN_EMAIL = 'admin@gstr1.test';
+  process.env.SUPER_ADMIN_PASSWORD = 'AdminPassword#2026';
+
+  let httpServer: import('http').Server | null = null;
+
+  try {
+    const [{ validateGstr1TemplateBuffer }, { previewAndValidateGstr1 }] = await Promise.all([
+      import('../src/server/gstr1Template.ts'),
+      import('../src/server/gstr1Converter.ts'),
+    ]);
+
+    // -------------------------------------------------------------------------
+    // PART A: Pure unit tests for effective-date rules, POS, UQC, & validation
+    // -------------------------------------------------------------------------
+    assert.equal(formatDateGstr1('2026-10-05'), '05-Oct-2026');
+    assert.equal(resolveGstr1PlaceOfSupply('09')?.formatted, '09-Uttar Pradesh');
+    assert.equal(resolveGstr1PlaceOfSupply('Delhi')?.formatted, '07-Delhi');
+    assert.equal(normalizeUqcForGstr1('NOS', '996712'), 'NA', 'SAC 99* must normalize UQC to NA');
+    assert.equal(normalizeUqcForGstr1('PCS', '850440'), 'PCS-PIECES');
+
+    const unitClient: ClientRecord = {
+      id: 'unit-client-1',
+      name: 'ASR SHIPPING SERVICES',
+      gstin: '07DRCPS8617F2ZH',
+      stateCode: '07',
+      defaultFinancialYear: '2026-27',
+      defaultReturnPeriod: '10/2026',
+      createdBy: 'u1',
+      createdAt: '',
+      updatedAt: '',
+    };
+
+    // Test 2: Effective-date B2CL vs B2CS threshold (₹2.5L before 2024-08-01 vs ₹1L from 2024-08-01)
+    const preAugUnregInter = makeSalesInvoice(unitClient, {
+      invoiceNumber: 'B2C-PRE-AUG',
+      invoiceDate: '2024-07-15',
+      receiverName: 'WALKIN CUSTOMER UP',
+      receiverGstin: '',
+      placeOfSupply: '09',
+      taxTreatment: 'inter',
+      aiTaxableTotal: '127118.64',
+      aiIgstTotal: '22881.36',
+      aiInvoiceTotal: '150000.00',
+      items: [
+        {
+          id: 'b2c-pre-1', slNo: 1, description: 'Machinery Part', hsnCode: '847989',
+          quantity: '1', units: 'NOS', rate: '127118.64', discount: '0',
+          taxableValue: '127118.64', gstRate: '18', cgstRate: '0', cgstAmount: '0',
+          sgstRate: '0', sgstAmount: '0', igstRate: '18', igstAmount: '22881.36',
+          cessAmount: '0', lineTotal: '150000.00',
+        },
+      ],
+    });
+    const preAugClass = classifySalesInvoiceForGstr1(
+      preAugUnregInter,
+      unitClient.stateCode,
+      DEFAULT_GSTR1_RULES
+    );
+    assert.equal(
+      preAugClass.bucket,
+      'b2cs',
+      '₹1.5L inter-state B2C dated 2024-07-15 must be B2CS (under ₹2.5L rule)'
+    );
+
+    const postAugUnregInter = makeSalesInvoice(unitClient, {
+      ...preAugUnregInter,
+      id: crypto.randomUUID(),
+      invoiceNumber: 'B2C-POST-AUG',
+      invoiceDate: '2024-08-15',
+    });
+    const postAugClass = classifySalesInvoiceForGstr1(
+      postAugUnregInter,
+      unitClient.stateCode,
+      DEFAULT_GSTR1_RULES
+    );
+    assert.equal(
+      postAugClass.bucket,
+      'b2cl',
+      '₹1.5L inter-state B2C dated 2024-08-15 must be B2CL (over ₹1L Notification 12/2024 rule)'
+    );
+
+    // Test 7 & 8: Missing mandatory fields, unverified exclusion, and duplicate blocking
+    const missingHsnInv = makeSalesInvoice(unitClient, {
+      invoiceNumber: 'ERR-NO-HSN',
+      receiverGstin: '09AAQFK8058G1ZQ',
+      placeOfSupply: '09',
+      taxTreatment: 'inter',
+      items: [
+        {
+          id: 'err-hsn-1', slNo: 1, description: 'Unmapped Item', hsnCode: '',
+          quantity: '1', units: 'NOS', rate: '1000', discount: '0',
+          taxableValue: '1000', gstRate: '18', cgstRate: '0', cgstAmount: '0',
+          sgstRate: '0', sgstAmount: '0', igstRate: '18', igstAmount: '180',
+          cessAmount: '0', lineTotal: '1180',
+        },
+      ],
+    });
+    const unverifiedInv = makeSalesInvoice(unitClient, {
+      invoiceNumber: 'UNVER-001',
+      humanVerified: false,
+      reviewStatus: 'Needs Review',
+      items: [
+        {
+          id: 'unv-1', slNo: 1, description: 'Agency', hsnCode: '996712',
+          quantity: '1', units: 'NOS', rate: '1000', discount: '0',
+          taxableValue: '1000', gstRate: '18', cgstRate: '0', cgstAmount: '0',
+          sgstRate: '0', sgstAmount: '0', igstRate: '18', igstAmount: '180',
+          cessAmount: '0', lineTotal: '1180',
+        },
+      ],
+    });
+    const posMismatchInv = makeSalesInvoice(unitClient, {
+      invoiceNumber: 'POS-MISMATCH-1',
+      receiverGstin: '07AAFCT5406M1Z3',
+      placeOfSupply: '07', // Same state as 07DRCPS... but marked IGST inter-state!
+      taxTreatment: 'inter',
+      items: [
+        {
+          id: 'pm-1', slNo: 1, description: 'Freight', hsnCode: '996712',
+          quantity: '1', units: 'NOS', rate: '1000', discount: '0',
+          taxableValue: '1000', gstRate: '18', cgstRate: '0', cgstAmount: '0',
+          sgstRate: '0', sgstAmount: '0', igstRate: '18', igstAmount: '180',
+          cessAmount: '0', lineTotal: '1180',
+        },
+      ],
+    });
+    const dupInvA = makeSalesInvoice(unitClient, {
+      invoiceNumber: 'DUP-100',
+      items: [
+        {
+          id: 'da-1', slNo: 1, description: 'Goods', hsnCode: '847989',
+          quantity: '1', units: 'NOS', rate: '1000', discount: '0',
+          taxableValue: '1000', gstRate: '18', cgstRate: '0', cgstAmount: '0',
+          sgstRate: '0', sgstAmount: '0', igstRate: '18', igstAmount: '180',
+          cessAmount: '0', lineTotal: '1180',
+        },
+      ],
+    });
+    const dupInvB = makeSalesInvoice(unitClient, {
+      ...dupInvA,
+      id: crypto.randomUUID(),
+      items: [{ ...dupInvA.items[0], id: 'db-1' }],
+    });
+    const dupNoteA = makeCreditDebitNote(unitClient, {
+      noteNumber: 'CN-DUP-1',
+      items: [
+        {
+          id: 'dna-1', slNo: 1, description: 'Refund', hsnCode: '996712',
+          quantity: '1', units: 'NOS', rate: '500', discount: '0',
+          taxableValue: '500', gstRate: '18', cgstRate: '0', cgstAmount: '0',
+          sgstRate: '0', sgstAmount: '0', igstRate: '18', igstAmount: '90',
+          cessAmount: '0', lineTotal: '590',
+        },
+      ],
+    });
+    const dupNoteB = makeCreditDebitNote(unitClient, {
+      ...dupNoteA,
+      id: crypto.randomUUID(),
+      items: [{ ...dupNoteA.items[0], id: 'dnb-1' }],
+    });
+
+    const badPreview = previewAndValidateGstr1({
+      client: unitClient,
+      salesInvoices: [missingHsnInv, unverifiedInv, posMismatchInv, dupInvA, dupInvB],
+      creditDebitNotes: [dupNoteA, dupNoteB],
+      activeTemplate: null,
+    });
+    assert.equal(badPreview.summary.canExport, false);
+    assert.ok(badPreview.summary.blockingErrors.some((e) => e.code === 'NO_ACTIVE_TEMPLATE'));
+    assert.ok(badPreview.summary.blockingErrors.some((e) => e.code === 'MISSING_HSN'));
+    assert.ok(badPreview.summary.blockingErrors.some((e) => e.code === 'POS_TAX_MISMATCH'));
+    assert.ok(badPreview.summary.blockingErrors.some((e) => e.code === 'DUPLICATE_INVOICE_NUMBER'));
+    assert.ok(badPreview.summary.blockingErrors.some((e) => e.code === 'DUPLICATE_NOTE_NUMBER'));
+    assert.equal(badPreview.summary.excludedInvoices, 1);
+
+    // Also validate Credit/Debit Note classification unit checks
+    const cdnrCheck = classifyCreditDebitNoteForGstr1(
+      dupNoteA,
+      unitClient.stateCode,
+      DEFAULT_GSTR1_RULES
+    );
+    assert.equal(cdnrCheck.bucket, 'cdnr');
+    const cdnurNote = makeCreditDebitNote(unitClient, {
+      noteType: 'Debit Note',
+      noteNumber: 'DN-UR-1',
+      noteDate: '2026-10-14',
+      receiverName: 'BIG UNREG BUYER',
+      receiverGstin: '',
+      placeOfSupply: '09',
+      taxTreatment: 'inter',
+      supplyClassification: 'B2CL',
+      items: [
+        {
+          id: 'dnur-1', slNo: 1, description: 'Machinery', hsnCode: '847989',
+          quantity: '1', units: 'NOS', rate: '120000', discount: '0',
+          taxableValue: '120000', gstRate: '18', cgstRate: '0', cgstAmount: '0',
+          sgstRate: '0', sgstAmount: '0', igstRate: '18', igstAmount: '21600',
+          cessAmount: '0', lineTotal: '141600',
+        },
+      ],
+    });
+    const cdnurCheck = classifyCreditDebitNoteForGstr1(
+      cdnurNote,
+      unitClient.stateCode,
+      DEFAULT_GSTR1_RULES
+    );
+    assert.equal(cdnurCheck.bucket, 'cdnur');
+    assert.equal(cdnurCheck.urType, 'B2CL');
+
+    // Template validator unit check
+    const validTplV20Buf = await buildMockOfficialGstr1TemplateBuffer('V2.0');
+    const validTplV21Buf = await buildMockOfficialGstr1TemplateBuffer('V2.1');
+    const invalidTplBuf = await buildInvalidGstr1TemplateBuffer();
+
+    const invalidValidation = await validateGstr1TemplateBuffer(invalidTplBuf, 'Broken.xlsx');
+    assert.equal(invalidValidation.valid, false);
+    assert.ok(invalidValidation.errors.length >= 5, 'Invalid template must report missing sheets & columns');
+
+    const validValidation = await validateGstr1TemplateBuffer(
+      validTplV20Buf,
+      'GSTR1_Excel_Workbook_Template_V2.0.xlsx'
+    );
+    assert.equal(validValidation.valid, true);
+    assert.equal(validValidation.validatedSheets.length, 7);
+    assert.equal(validValidation.detectedVersion, 'V2.0');
+
+    // Verify official GSTN V2.0 alternate header wording (Rate (%), Cess, Note/Refund Voucher, Name of Recipient, asterisks)
+    const altWb = new ExcelJS.Workbook();
+    altWb.addWorksheet('b2b,sez,de').getRow(4).values = [
+      'GSTIN/UIN of Recipient*', 'Name of Recipient', 'Invoice Number*', 'Invoice Date*',
+      'Invoice Value*', 'Place of Supply (POS)*', 'Reverse Charge*', 'Invoice Type',
+      'E-Commerce GSTIN', 'Rate (%)*', 'Taxable Value*', 'Cess (₹)',
+    ];
+    altWb.addWorksheet('b2cl').getRow(4).values = [
+      'Invoice Number*', 'Invoice Date*', 'Invoice Value*', 'Place of Supply*',
+      'Rate (%)', 'Taxable Value*', 'Cess', 'E-Commerce GSTIN',
+    ];
+    altWb.addWorksheet('b2cs').getRow(4).values = [
+      'Type*', 'Place of Supply*', 'Rate (%)', 'Taxable Value*', 'Cess', 'E-Commerce GSTIN',
+    ];
+    altWb.addWorksheet('cdnr').getRow(4).values = [
+      'GSTIN/UIN of Recipient*', 'Name of Recipient', 'Note/Refund Voucher Number*',
+      'Note/Refund Voucher Date*', 'Document Type*', 'Place of Supply*',
+      'Note/Refund Voucher Value*', 'Rate (%)', 'Taxable Value*', 'Cess',
+    ];
+    altWb.addWorksheet('cdnur').getRow(4).values = [
+      'UR Type*', 'Note/Refund Voucher Number*', 'Note/Refund Voucher Date*',
+      'Document Type*', 'Place of Supply*', 'Note/Refund Voucher Value*',
+      'Rate (%)', 'Taxable Value*', 'Cess',
+    ];
+    altWb.addWorksheet('hsn').getRow(4).values = [
+      'HSN', 'Description', 'UQC', 'Total Quantity', 'Total Value',
+      'Rate (%)', 'Total Taxable Value', 'Integrated Tax (IGST)', 'Central Tax (CGST)',
+      'State/UT Tax (SGST/UTGST)', 'Cess',
+    ];
+    altWb.addWorksheet('docs').getRow(4).values = [
+      'Nature of Document', 'Sr. No. From', 'Sr. No. To', 'Total Number', 'Cancelled',
+    ];
+    const altValidation = await validateGstr1TemplateBuffer(
+      Buffer.from(await altWb.xlsx.writeBuffer()),
+      'GSTR1_Excel_Workbook_Template_V2.0.xlsx'
+    );
+    assert.equal(altValidation.valid, true, `Alternate V2.0 headers should pass: ${altValidation.errors.join('; ')}`);
+    assert.equal(altValidation.validatedSheets.length, 7);
+
+    // -------------------------------------------------------------------------
+    // PART B: Full HTTP API end-to-end tests + ExcelJS workbook verification
+    // -------------------------------------------------------------------------
+    const [{ app }, storage, auth] = await Promise.all([
+      import('../server.ts'),
+      import('../src/server/storage.ts'),
+      import('../src/server/auth.ts'),
+    ]);
+
+    await storage.initializeStorage();
+    await auth.syncEnvSuperAdminIfConfigured();
+
+    httpServer = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => httpServer!.once('listening', resolve));
+    const port = (httpServer.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const login = async (email: string, password: string) => {
+      const res = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      });
+      assert.equal(res.status, 200);
+      return (await res.json()) as { token: string; user: UserRecord };
+    };
+
+    const admin = await login('admin@gstr1.test', 'AdminPassword#2026');
+
+    // Create 2 clients to test multi-client isolation
+    const c1Res = await fetch(`${baseUrl}/api/clients`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({
+        name: 'ASR SHIPPING SERVICES',
+        gstin: '07DRCPS8617F2ZH',
+        defaultFinancialYear: '2026-27',
+        defaultReturnPeriod: '10/2026',
+      }),
+    });
+    assert.equal(c1Res.status, 201);
+    const { client: client1 } = (await c1Res.json()) as { client: ClientRecord };
+
+    const c2Res = await fetch(`${baseUrl}/api/clients`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({
+        name: 'OTHER ISOLATED CLIENT',
+        gstin: '27AAACO1234A1Z5',
+        defaultFinancialYear: '2026-27',
+        defaultReturnPeriod: '10/2026',
+      }),
+    });
+    assert.equal(c2Res.status, 201);
+    const { client: client2 } = (await c2Res.json()) as { client: ClientRecord };
+
+    // Create staff assigned ONLY to client1
+    const staffCreateRes = await fetch(`${baseUrl}/api/staff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({
+        name: 'GSTR1 Staff',
+        email: 'staff@gstr1.test',
+        password: 'StaffPassword#2026',
+        assignedClientIds: [client1.id],
+      }),
+    });
+    assert.equal(staffCreateRes.status, 201);
+    const staff = await login('staff@gstr1.test', 'StaffPassword#2026');
+
+    // Test 11a: Staff MUST get 403 on Master Admin template management routes
+    const staffTplList = await fetch(`${baseUrl}/api/admin/gstr1/templates`, {
+      headers: { Authorization: `Bearer ${staff.token}` },
+    });
+    assert.equal(staffTplList.status, 403, 'Staff must not access admin GSTR-1 templates list');
+
+    const staffTplForm = new FormData();
+    staffTplForm.append(
+      'file',
+      new Blob([new Uint8Array(validTplV20Buf)], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      'GSTR1_Excel_Workbook_Template_V2.0.xlsx'
+    );
+    const staffTplUpload = await fetch(`${baseUrl}/api/admin/gstr1/templates/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${staff.token}` },
+      body: staffTplForm,
+    });
+    assert.equal(staffTplUpload.status, 403, 'Staff must not upload GSTR-1 templates');
+
+    // Test 9: Invalid template upload rejected by Master Admin route with detailed validationErrors
+    const badTplForm = new FormData();
+    badTplForm.append(
+      'file',
+      new Blob([new Uint8Array(invalidTplBuf)], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      'Invalid_Template.xlsx'
+    );
+    const badTplRes = await fetch(`${baseUrl}/api/admin/gstr1/templates/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}` },
+      body: badTplForm,
+    });
+    assert.equal(badTplRes.status, 400);
+    const badTplJson = (await badTplRes.json()) as { validationErrors?: string[] };
+    assert.ok(Array.isArray(badTplJson.validationErrors) && badTplJson.validationErrors.length >= 5);
+
+    // Upload valid official GSTR-1 V2.0 template as Master Admin
+    const v20Form = new FormData();
+    v20Form.append(
+      'file',
+      new Blob([new Uint8Array(validTplV20Buf)], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      'GSTR1_Excel_Workbook_Template_V2.0.xlsx'
+    );
+    v20Form.append('version', 'V2.0');
+    v20Form.append('activate', 'true');
+    const v20Res = await fetch(`${baseUrl}/api/admin/gstr1/templates/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}` },
+      body: v20Form,
+    });
+    assert.equal(v20Res.status, 201);
+    const { template: tplV20 } = (await v20Res.json()) as { template: Gstr1TemplateRecord };
+    assert.equal(tplV20.status, 'active');
+    assert.equal(tplV20.version, 'V2.0');
+
+    // Test 12: Live PDF Extraction Progress Loader & failure PDF preservation
+    const samplePdfBytes = await fs.readFile(
+      path.resolve(process.cwd(), 'public/assets/aistudio/Sales_Invoices_9826e059.pdf')
+    );
+
+    // 12a. Simulated failed extraction preserves uploaded PDF & marks batch + job failed
+    app.locals.pdfProcessor = async ({ onProgress }: { onProgress?: (p: { status: 'reading' | 'extracting' | 'validating'; stage: string; completedPages: number; totalPages: number }) => void }) => {
+      onProgress?.({
+        status: 'extracting',
+        stage: 'Extracting pages 1-2 of 9...',
+        completedPages: 2,
+        totalPages: 9,
+      });
+      throw new Error('{"error":{"code":503,"message":"Temporarily overloaded"}}');
+    };
+    const failedJobId = crypto.randomUUID();
+    const failUploadForm = new FormData();
+    failUploadForm.append(
+      'file',
+      new Blob([new Uint8Array(samplePdfBytes)], { type: 'application/pdf' }),
+      'failed_sales_batch.pdf'
+    );
+    failUploadForm.append('category', 'sales');
+    failUploadForm.append('financialYear', '2026-27');
+    failUploadForm.append('returnPeriod', '10/2026');
+    failUploadForm.append('jobId', failedJobId);
+
+    const failUploadRes = await fetch(`${baseUrl}/api/clients/${client1.id}/batches/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}` },
+      body: failUploadForm,
+    });
+    assert.equal(failUploadRes.status, 503);
+
+    const failJobStatusRes = await fetch(
+      `${baseUrl}/api/clients/${client1.id}/extraction-jobs/${failedJobId}`,
+      { headers: { Authorization: `Bearer ${admin.token}` } }
+    );
+    assert.equal(failJobStatusRes.status, 200);
+    const { job: failJob } = (await failJobStatusRes.json()) as {
+      job: { status: string; batchId?: string; error?: string };
+    };
+    assert.equal(failJob.status, 'failed');
+    assert.ok(failJob.batchId, 'Failed job must record preserved batchId');
+
+    // Confirm failed batch & PDF file are preserved on disk
+    const failPdfDl = await fetch(
+      `${baseUrl}/api/clients/${client1.id}/batches/${failJob.batchId}/pdf`,
+      { headers: { Authorization: `Bearer ${admin.token}` } }
+    );
+    assert.equal(failPdfDl.status, 200);
+
+    // 12b. Live progress tracking during in-flight Credit Note PDF upload + separation from normal invoices
+    let releaseNoteExtractor!: () => void;
+    let extractorStartedResolve!: () => void;
+    const extractorStarted = new Promise<void>((r) => {
+      extractorStartedResolve = r;
+    });
+
+    app.locals.noteProcessor = async ({
+      batchId,
+      onProgress,
+    }: {
+      batchId: string;
+      onProgress?: (p: { status: 'reading' | 'extracting' | 'validating'; stage: string; completedPages: number; totalPages: number }) => void;
+    }) => {
+      onProgress?.({
+        status: 'extracting',
+        stage: 'Extracting Credit Note page 1 of 2...',
+        completedPages: 1,
+        totalPages: 2,
+      });
+      extractorStartedResolve();
+      await new Promise<void>((resolve) => {
+        releaseNoteExtractor = resolve;
+      });
+      onProgress?.({
+        status: 'validating',
+        stage: 'Validating extracted Credit Notes...',
+        completedPages: 2,
+        totalPages: 2,
+      });
+      return {
+        pageCount: 2,
+        warnings: [],
+        notes: [
+          makeCreditDebitNote(client1, {
+            id: 'note-cdnr-1',
+            batchId,
+            noteType: 'Credit Note',
+            noteNumber: 'CN-2026-01',
+            noteDate: '2026-10-12',
+            originalInvoiceNumber: 'ASR-101',
+            originalInvoiceDate: '2026-10-05',
+            receiverName: 'KS EXPORT',
+            receiverGstin: '09AAQFK8058G1ZQ',
+            placeOfSupply: '09',
+            taxTreatment: 'inter',
+            humanVerified: false,
+            reviewStatus: 'Needs Review',
+            items: [
+              {
+                id: 'cni-1', slNo: 1, description: 'Agency Charges', hsnCode: '996712',
+                quantity: '1', units: 'NOS', rate: '1000.00', discount: '0',
+                taxableValue: '1000.00', gstRate: '18', cgstRate: '0', cgstAmount: '0',
+                sgstRate: '0', sgstAmount: '0', igstRate: '18', igstAmount: '180.00',
+                cessAmount: '0', lineTotal: '1180.00',
+              },
+            ],
+          }),
+          makeCreditDebitNote(client1, {
+            id: 'note-cdnur-1',
+            batchId,
+            noteType: 'Debit Note',
+            noteNumber: 'DN-2026-01',
+            noteDate: '2026-10-14',
+            originalInvoiceNumber: 'B2CL-01',
+            originalInvoiceDate: '2026-10-08',
+            receiverName: 'LARGE UNREGISTERED BUYER',
+            receiverGstin: '',
+            placeOfSupply: '09',
+            supplyClassification: 'B2CL',
+            taxTreatment: 'inter',
+            humanVerified: false,
+            reviewStatus: 'Needs Review',
+            items: [
+              {
+                id: 'dni-1', slNo: 1, description: 'Industrial Valves', hsnCode: '848180',
+                quantity: '2', units: 'PCS', rate: '10000.00', discount: '0',
+                taxableValue: '20000.00', gstRate: '18', cgstRate: '0', cgstAmount: '0',
+                sgstRate: '0', sgstAmount: '0', igstRate: '18', igstAmount: '3600.00',
+                cessAmount: '0', lineTotal: '23600.00',
+              },
+            ],
+          }),
+        ],
+      };
+    };
+
+    const noteJobId = crypto.randomUUID();
+    const noteForm = new FormData();
+    noteForm.append(
+      'file',
+      new Blob([new Uint8Array(samplePdfBytes)], { type: 'application/pdf' }),
+      'credit_notes_oct2026.pdf'
+    );
+    noteForm.append('category', 'credit_note');
+    noteForm.append('financialYear', '2026-27');
+    noteForm.append('returnPeriod', '10/2026');
+    noteForm.append('jobId', noteJobId);
+
+    const noteUploadPromise = fetch(`${baseUrl}/api/clients/${client1.id}/notes/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}` },
+      body: noteForm,
+    });
+
+    await extractorStarted;
+    // Poll live extraction job while running — MUST NOT report completed prematurely!
+    const liveJobRes = await fetch(
+      `${baseUrl}/api/clients/${client1.id}/extraction-jobs/${noteJobId}`,
+      { headers: { Authorization: `Bearer ${admin.token}` } }
+    );
+    assert.equal(liveJobRes.status, 200);
+    const { job: liveJob } = (await liveJobRes.json()) as {
+      job: { status: string; completedPages: number; totalPages: number; stage: string };
+    };
+    assert.equal(liveJob.status, 'extracting');
+    assert.equal(liveJob.completedPages, 1);
+    assert.equal(liveJob.totalPages, 2);
+
+    // Staff must NOT access client2's extraction jobs or notes
+    const staffBlockedJob = await fetch(
+      `${baseUrl}/api/clients/${client2.id}/extraction-jobs/${noteJobId}`,
+      { headers: { Authorization: `Bearer ${staff.token}` } }
+    );
+    assert.equal(staffBlockedJob.status, 403);
+
+    // Release note extractor and wait for completion
+    releaseNoteExtractor();
+    const noteUploadRes = await noteUploadPromise;
+    assert.equal(noteUploadRes.status, 201);
+
+    const doneJobRes = await fetch(
+      `${baseUrl}/api/clients/${client1.id}/extraction-jobs/${noteJobId}`,
+      { headers: { Authorization: `Bearer ${admin.token}` } }
+    );
+    const { job: doneJob } = (await doneJobRes.json()) as {
+      job: { status: string; completedPages: number; totalPages: number; extractedCount: number };
+    };
+    assert.equal(doneJob.status, 'completed');
+    assert.equal(doneJob.completedPages, 2);
+    assert.equal(doneJob.extractedCount, 2);
+
+    // Verify Credit/Debit Notes are stored separately and NEVER appear in /invoices!
+    const invsBeforeSeed = await (
+      await fetch(`${baseUrl}/api/clients/${client1.id}/invoices?category=sales`, {
+        headers: { Authorization: `Bearer ${admin.token}` },
+      })
+    ).json();
+    assert.equal(invsBeforeSeed.invoices.length, 0, 'Credit/Debit Notes must NEVER appear as sales invoices');
+
+    // Verify both Credit/Debit Notes via HTTP bulk verify
+    const verifyNotesRes = await fetch(`${baseUrl}/api/clients/${client1.id}/notes/verify-clean`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({}),
+    });
+    assert.equal(verifyNotesRes.status, 200);
+    const verifyNotesJson = (await verifyNotesRes.json()) as { verifiedCount: number };
+    assert.equal(verifyNotesJson.verifiedCount, 2);
+
+    // -------------------------------------------------------------------------
+    // Seed comprehensive verified Sales Invoices covering Tests 1, 2, 4, 5, 6
+    // -------------------------------------------------------------------------
+    const salesBatch: DocumentBatch = {
+      id: 'batch-gstr1-sales',
+      clientId: client1.id,
+      category: 'sales',
+      financialYear: '2026-27',
+      returnPeriod: '10/2026',
+      originalFilename: 'sales_oct2026.pdf',
+      storedFilePath: `${client1.id}/sales_oct2026.pdf`,
+      fileSizeBytes: 1234,
+      pageCount: 5,
+      status: 'completed',
+      invoiceCount: 5,
+      uploadedBy: admin.user.id,
+      createdAt: '2026-10-15T09:00:00.000Z',
+      updatedAt: '2026-10-15T09:00:00.000Z',
+    };
+
+    // Invoice 1 (Test 1 + Test 4): B2B Registered multi-item SAME rate (3 items @ 18% -> MUST collapse to 1 row in b2b,sez,de)
+    const invB2bSameRate = makeSalesInvoice(client1, {
+      id: 'inv-b2b-same-rate',
+      batchId: salesBatch.id,
+      invoiceNumber: 'ASR-101',
+      invoiceDate: '2026-10-05',
+      receiverName: 'KS EXPORT',
+      receiverGstin: '09AAQFK8058G1ZQ',
+      placeOfSupply: '09',
+      taxTreatment: 'inter',
+      roundOff: '-0.12',
+      aiTaxableTotal: '6984.00',
+      aiIgstTotal: '1257.12',
+      aiInvoiceTotal: '8241.00',
+      items: [
+        {
+          id: 'i-sr-1', slNo: 1, description: 'Agency Charges', hsnCode: '996712',
+          quantity: '1', units: 'NOS', rate: '2500.00', discount: '0',
+          taxableValue: '2500.00', gstRate: '18', cgstRate: '0', cgstAmount: '0',
+          sgstRate: '0', sgstAmount: '0', igstRate: '18', igstAmount: '450.00',
+          cessAmount: '0', lineTotal: '2950.00',
+        },
+        {
+          id: 'i-sr-2', slNo: 2, description: 'Sorting Charges', hsnCode: '996712',
+          quantity: '1', units: 'NOS', rate: '2242.00', discount: '0',
+          taxableValue: '2242.00', gstRate: '18', cgstRate: '0', cgstAmount: '0',
+          sgstRate: '0', sgstAmount: '0', igstRate: '18', igstAmount: '403.56',
+          cessAmount: '0', lineTotal: '2645.56',
+        },
+        {
+          id: 'i-sr-3', slNo: 3, description: 'Measurement Charges', hsnCode: '996712',
+          quantity: '1', units: 'NOS', rate: '2242.00', discount: '0',
+          taxableValue: '2242.00', gstRate: '18', cgstRate: '0', cgstAmount: '0',
+          sgstRate: '0', sgstAmount: '0', igstRate: '18', igstAmount: '403.56',
+          cessAmount: '0', lineTotal: '2645.56',
+        },
+      ],
+    });
+
+    // Invoice 2 (Test 5): B2B Registered MULTI-RATE invoice (5% + 18% -> MUST emit 2 distinct rate rows with NO duplicate taxable values)
+    const invB2bMultiRate = makeSalesInvoice(client1, {
+      id: 'inv-b2b-multi-rate',
+      batchId: salesBatch.id,
+      invoiceNumber: 'ASR-102',
+      invoiceDate: '2026-10-06',
+      receiverName: 'DELHI TRADERS PVT LTD',
+      receiverGstin: '07AAFCT5406M1Z3',
+      placeOfSupply: '07',
+      taxTreatment: 'intra',
+      aiTaxableTotal: '30000.00',
+      aiCgstTotal: '2050.00',
+      aiSgstTotal: '2050.00',
+      aiInvoiceTotal: '34100.00',
+      items: [
+        {
+          id: 'i-mr-1', slNo: 1, description: 'Ocean Freight', hsnCode: '996521',
+          quantity: '1', units: 'NOS', rate: '10000.00', discount: '0',
+          taxableValue: '10000.00', gstRate: '5', cgstRate: '2.5', cgstAmount: '250.00',
+          sgstRate: '2.5', sgstAmount: '250.00', igstRate: '0', igstAmount: '0',
+          cessAmount: '0', lineTotal: '10500.00',
+        },
+        {
+          id: 'i-mr-2', slNo: 2, description: 'Handling Services', hsnCode: '996712',
+          quantity: '1', units: 'NOS', rate: '20000.00', discount: '0',
+          taxableValue: '20000.00', gstRate: '18', cgstRate: '9', cgstAmount: '1800.00',
+          sgstRate: '9', sgstAmount: '1800.00', igstRate: '0', igstAmount: '0',
+          cessAmount: '0', lineTotal: '23600.00',
+        },
+      ],
+    });
+
+    // Invoice 3 (Test 2a): B2CL Large Unregistered Inter-state (> ₹1,00,000 in Oct 2026)
+    const invB2cl = makeSalesInvoice(client1, {
+      id: 'inv-b2cl-1',
+      batchId: salesBatch.id,
+      invoiceNumber: 'ASR-103',
+      invoiceDate: '2026-10-08',
+      receiverName: 'LARGE UNREGISTERED BUYER',
+      receiverGstin: '',
+      placeOfSupply: '09',
+      taxTreatment: 'inter',
+      aiTaxableTotal: '120000.00',
+      aiIgstTotal: '21600.00',
+      aiInvoiceTotal: '141600.00',
+      items: [
+        {
+          id: 'i-b2cl-1', slNo: 1, description: 'Industrial Valves', hsnCode: '848180',
+          quantity: '12', units: 'PCS', rate: '10000.00', discount: '0',
+          taxableValue: '120000.00', gstRate: '18', cgstRate: '0', cgstAmount: '0',
+          sgstRate: '0', sgstAmount: '0', igstRate: '18', igstAmount: '21600.00',
+          cessAmount: '0', lineTotal: '141600.00',
+        },
+      ],
+    });
+
+    // Invoices 4 & 5 (Test 2b): Two B2CS Intra-state unregistered invoices @ 18% -> MUST consolidate into 1 B2CS row!
+    const invB2cs1 = makeSalesInvoice(client1, {
+      id: 'inv-b2cs-1',
+      batchId: salesBatch.id,
+      invoiceNumber: 'ASR-104',
+      invoiceDate: '2026-10-09',
+      receiverName: 'RETAIL CUSTOMER 1',
+      receiverGstin: '',
+      placeOfSupply: '07',
+      taxTreatment: 'intra',
+      items: [
+        {
+          id: 'i-b2cs-1', slNo: 1, description: 'Spare Gasket', hsnCode: '401693',
+          quantity: '5', units: 'PCS', rate: '1000.00', discount: '0',
+          taxableValue: '5000.00', gstRate: '18', cgstRate: '9', cgstAmount: '450.00',
+          sgstRate: '9', sgstAmount: '450.00', igstRate: '0', igstAmount: '0',
+          cessAmount: '0', lineTotal: '5900.00',
+        },
+      ],
+    });
+    const invB2cs2 = makeSalesInvoice(client1, {
+      id: 'inv-b2cs-2',
+      batchId: salesBatch.id,
+      invoiceNumber: 'ASR-105',
+      invoiceDate: '2026-10-10',
+      receiverName: 'RETAIL CUSTOMER 2',
+      receiverGstin: '',
+      placeOfSupply: '07',
+      taxTreatment: 'intra',
+      items: [
+        {
+          id: 'i-b2cs-2', slNo: 1, description: 'Spare Gasket', hsnCode: '401693',
+          quantity: '3', units: 'PCS', rate: '1000.00', discount: '0',
+          taxableValue: '3000.00', gstRate: '18', cgstRate: '9', cgstAmount: '270.00',
+          sgstRate: '9', sgstAmount: '270.00', igstRate: '0', igstAmount: '0',
+          cessAmount: '0', lineTotal: '3540.00',
+        },
+      ],
+    });
+
+    await storage.updateDb((state) => {
+      state.batches.push(salesBatch);
+      state.invoices.push(invB2bSameRate, invB2bMultiRate, invB2cl, invB2cs1, invB2cs2);
+    });
+
+    // Test 11b: Staff can preview/export client1, blocked 403 on client2
+    const staffClient2Preview = await fetch(`${baseUrl}/api/clients/${client2.id}/gstr1/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({ financialYear: '2026-27', returnPeriod: '10/2026' }),
+    });
+    assert.equal(staffClient2Preview.status, 403, 'Staff must not access unassigned client GSTR-1 preview');
+
+    // Run Pre-Export Preview for client1 as assigned Staff
+    const previewRes = await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({ financialYear: '2026-27', returnPeriod: '10/2026' }),
+    });
+    assert.equal(previewRes.status, 200);
+    const previewJson = (await previewRes.json()) as {
+      summary: {
+        canExport: boolean;
+        includedInvoices: number;
+        includedNotes: number;
+        sheetRowCounts: Record<string, number>;
+      };
+    };
+    assert.equal(previewJson.summary.canExport, true);
+    assert.equal(previewJson.summary.includedInvoices, 5);
+    assert.equal(previewJson.summary.includedNotes, 2);
+    assert.equal(previewJson.summary.sheetRowCounts.b2b, 3, '1 collapsed + 2 multi-rate = 3 B2B rows');
+    assert.equal(previewJson.summary.sheetRowCounts.b2cl, 1);
+    assert.equal(previewJson.summary.sheetRowCounts.b2cs, 1, '2 intra-state 18% B2CS invoices collapse into 1 row');
+    assert.equal(previewJson.summary.sheetRowCounts.cdnr, 1);
+    assert.equal(previewJson.summary.sheetRowCounts.cdnur, 1);
+    assert.equal(previewJson.summary.sheetRowCounts.docs, 3, 'Invoices + Credit Notes + Debit Notes = 3 docs rows');
+
+    // Generate GSTR-1 Export #1 using Template V2.0
+    const export1Res = await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({ financialYear: '2026-27', returnPeriod: '10/2026' }),
+    });
+    assert.equal(export1Res.status, 201);
+    const { exportRecord: export1 } = (await export1Res.json()) as {
+      exportRecord: Gstr1ExportRecord;
+    };
+    assert.equal(export1.templateId, tplV20.id);
+    assert.equal(export1.templateVersion, 'V2.0');
+
+    // Download Export #1 and REOPEN with ExcelJS to strictly verify template preservation & values!
+    const dl1Res = await fetch(
+      `${baseUrl}/api/clients/${client1.id}/gstr1/exports/${export1.id}/download`,
+      { headers: { Authorization: `Bearer ${staff.token}` } }
+    );
+    assert.equal(dl1Res.status, 200);
+    const export1Buf = Buffer.from(await dl1Res.arrayBuffer());
+
+    const wbOut = new ExcelJS.Workbook();
+    await wbOut.xlsx.load(export1Buf as unknown as ArrayBuffer);
+
+    // 1. All 11 original template sheets must still exist in original order
+    assert.deepEqual(
+      wbOut.worksheets.map((ws) => ws.name),
+      ['b2b,sez,de', 'b2cl', 'b2cs', 'cdnr', 'cdnur', 'hsn', 'docs', 'b2ba', 'exp', 'at', 'exemp']
+    );
+
+    // 2. Verify Row 1-4 headers, Row 3 summary formulas, and styling preserved on b2b,sez,de
+    const outB2b = wbOut.getWorksheet('b2b,sez,de')!;
+    assert.equal(outB2b.getCell('A1').value, 'Summary For B2B, SEZ, DE (4A, 4B, 6B, 6C) - V2.0');
+    assert.equal(
+      (outB2b.getCell('E3').value as ExcelJS.CellFormulaValue)?.formula,
+      'SUM(E5:E1000)',
+      'Template summary formula on E3 must NOT be overwritten'
+    );
+    assert.equal(
+      (outB2b.getCell('L3').value as ExcelJS.CellFormulaValue)?.formula,
+      'SUM(L5:L1000)',
+      'Template summary formula on L3 must NOT be overwritten'
+    );
+    assert.equal(outB2b.getRow(4).getCell(1).value, 'GSTIN/UIN of Recipient');
+    assert.equal(outB2b.getRow(4).getCell(1).font?.bold, true, 'Row 4 header styling must be preserved');
+
+    // Row 5: ASR-101 collapsed from 3 items @ 18% -> 1 row!
+    assert.equal(outB2b.getRow(5).getCell(1).value, '09AAQFK8058G1ZQ');
+    assert.equal(outB2b.getRow(5).getCell(3).value, 'ASR-101');
+    assert.equal(outB2b.getRow(5).getCell(4).value, '05-Oct-2026');
+    assert.equal(outB2b.getRow(5).getCell(5).value, 8241);
+    assert.equal(outB2b.getRow(5).getCell(6).value, '09-Uttar Pradesh');
+    assert.equal(outB2b.getRow(5).getCell(7).value, 'N');
+    assert.equal(outB2b.getRow(5).getCell(9).value, 'Regular B2B');
+    assert.equal(outB2b.getRow(5).getCell(11).value, 18);
+    assert.equal(outB2b.getRow(5).getCell(12).value, 6984);
+
+    // Rows 6-7: ASR-102 multi-rate (5% and 18%)
+    assert.equal(outB2b.getRow(6).getCell(3).value, 'ASR-102');
+    assert.equal(outB2b.getRow(6).getCell(11).value, 5);
+    assert.equal(outB2b.getRow(6).getCell(12).value, 10000);
+    assert.equal(outB2b.getRow(7).getCell(3).value, 'ASR-102');
+    assert.equal(outB2b.getRow(7).getCell(11).value, 18);
+    assert.equal(outB2b.getRow(7).getCell(12).value, 20000);
+    assert.equal(outB2b.getRow(8).getCell(3).value, null, 'No extra duplicate rows in b2b,sez,de');
+
+    // 3. Verify b2cl sheet
+    const outB2cl = wbOut.getWorksheet('b2cl')!;
+    assert.equal((outB2cl.getCell('C3').value as ExcelJS.CellFormulaValue)?.formula, 'SUM(C5:C1000)');
+    assert.equal(outB2cl.getRow(5).getCell(1).value, 'ASR-103');
+    assert.equal(outB2cl.getRow(5).getCell(3).value, 141600);
+    assert.equal(outB2cl.getRow(5).getCell(4).value, '09-Uttar Pradesh');
+    assert.equal(outB2cl.getRow(5).getCell(6).value, 18);
+    assert.equal(outB2cl.getRow(5).getCell(7).value, 120000);
+
+    // 4. Verify consolidated b2cs sheet (5000 + 3000 = 8000)
+    const outB2cs = wbOut.getWorksheet('b2cs')!;
+    assert.equal((outB2cs.getCell('E3').value as ExcelJS.CellFormulaValue)?.formula, 'SUM(E5:E1000)');
+    assert.equal(outB2cs.getRow(5).getCell(1).value, 'OE');
+    assert.equal(outB2cs.getRow(5).getCell(2).value, '07-Delhi');
+    assert.equal(outB2cs.getRow(5).getCell(4).value, 18);
+    assert.equal(outB2cs.getRow(5).getCell(5).value, 8000);
+
+    // 5. Verify cdnr & cdnur sheets
+    const outCdnr = wbOut.getWorksheet('cdnr')!;
+    assert.equal(outCdnr.getRow(5).getCell(1).value, '09AAQFK8058G1ZQ');
+    assert.equal(outCdnr.getRow(5).getCell(3).value, 'CN-2026-01');
+    assert.equal(outCdnr.getRow(5).getCell(5).value, 'C');
+    assert.equal(outCdnr.getRow(5).getCell(9).value, 1180);
+    assert.equal(outCdnr.getRow(5).getCell(11).value, 18);
+    assert.equal(outCdnr.getRow(5).getCell(12).value, 1000);
+
+    const outCdnur = wbOut.getWorksheet('cdnur')!;
+    assert.equal(outCdnur.getRow(5).getCell(1).value, 'B2CL');
+    assert.equal(outCdnur.getRow(5).getCell(2).value, 'DN-2026-01');
+    assert.equal(outCdnur.getRow(5).getCell(4).value, 'D');
+    assert.equal(outCdnur.getRow(5).getCell(6).value, 23600);
+    assert.equal(outCdnur.getRow(5).getCell(9).value, 20000);
+
+    // 6. Verify HSN aggregation (including Credit Note subtraction & Debit Note addition + SAC UQC = NA)
+    const outHsn = wbOut.getWorksheet('hsn')!;
+    assert.equal((outHsn.getCell('E3').value as ExcelJS.CellFormulaValue)?.formula, 'SUM(E5:E1000)');
+    const hsnRows: Array<{
+      hsn: string;
+      desc: string;
+      uqc: string;
+      qty: number;
+      totalValue: number;
+      rate: number;
+      taxable: number;
+    }> = [];
+    for (let r = 5; r <= outHsn.rowCount; r++) {
+      const code = outHsn.getRow(r).getCell(1).value;
+      if (!code) continue;
+      hsnRows.push({
+        hsn: String(code),
+        desc: String(outHsn.getRow(r).getCell(2).value || ''),
+        uqc: String(outHsn.getRow(r).getCell(3).value || ''),
+        qty: Number(outHsn.getRow(r).getCell(4).value || 0),
+        totalValue: Number(outHsn.getRow(r).getCell(5).value || 0),
+        rate: Number(outHsn.getRow(r).getCell(6).value || 0),
+        taxable: Number(outHsn.getRow(r).getCell(7).value || 0),
+      });
+    }
+    // 848180 (Industrial Valves): 12 pcs (120,000) + Debit Note 2 pcs (20,000) = 14 pcs, 140,000 taxable!
+    const valveHsn = hsnRows.find((r) => r.hsn === '848180');
+    assert.ok(valveHsn, 'HSN 848180 must be present');
+    assert.equal(valveHsn.uqc, 'PCS-PIECES');
+    assert.equal(valveHsn.qty, 14);
+    assert.equal(valveHsn.taxable, 140000);
+
+    // 996712 (Agency Charges): 2,500 sales - 1,000 Credit Note = 1,500 taxable, UQC = NA
+    const agencyHsn = hsnRows.find((r) => r.hsn === '996712' && r.desc.toLowerCase() === 'agency charges');
+    assert.ok(agencyHsn, 'SAC 996712 Agency Charges must be present');
+    assert.equal(agencyHsn.uqc, 'NA');
+    assert.equal(agencyHsn.taxable, 1500);
+
+    // 401693 (Spare Gasket): 5 + 3 = 8 pcs, 8,000 taxable
+    const gasketHsn = hsnRows.find((r) => r.hsn === '401693');
+    assert.ok(gasketHsn, 'HSN 401693 must be aggregated across both B2CS invoices');
+    assert.equal(gasketHsn.qty, 8);
+    assert.equal(gasketHsn.taxable, 8000);
+
+    // 7. Verify docs sheet
+    const outDocs = wbOut.getWorksheet('docs')!;
+    assert.equal(outDocs.getRow(5).getCell(1).value, 'Invoices for outward supply');
+    assert.equal(outDocs.getRow(5).getCell(2).value, 'ASR-101');
+    assert.equal(outDocs.getRow(5).getCell(3).value, 'ASR-105');
+    assert.equal(outDocs.getRow(5).getCell(4).value, 5);
+    assert.equal(outDocs.getRow(5).getCell(5).value, 0);
+
+    // 8. Verify untouched extra sheets remain completely unmodified
+    for (const extraName of ['b2ba', 'exp', 'at', 'exemp']) {
+      const ws = wbOut.getWorksheet(extraName)!;
+      assert.equal(ws.getCell('A1').value, `Official Untouched Sheet ${extraName.toUpperCase()} (V2.0)`);
+      assert.equal((ws.getCell('B3').value as ExcelJS.CellFormulaValue)?.formula, 'SUM(B5:B100)');
+      assert.equal(ws.getRow(5).getCell(1).value, null, `Untouched sheet ${extraName} must have no data rows`);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 10: Template version activation/deactivation & historical export preservation
+    // -------------------------------------------------------------------------
+    const v21Form = new FormData();
+    v21Form.append(
+      'file',
+      new Blob([new Uint8Array(validTplV21Buf)], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      'GSTR1_Excel_Workbook_Template_V2.1.xlsx'
+    );
+    v21Form.append('version', 'V2.1');
+    v21Form.append('activate', 'true');
+    const v21Res = await fetch(`${baseUrl}/api/admin/gstr1/templates/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}` },
+      body: v21Form,
+    });
+    assert.equal(v21Res.status, 201);
+    const { template: tplV21 } = (await v21Res.json()) as { template: Gstr1TemplateRecord };
+    assert.equal(tplV21.status, 'active');
+
+    // Confirm V2.0 was automatically retained as inactive history
+    const listTplRes = await fetch(`${baseUrl}/api/admin/gstr1/templates`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    const { templates: allTpls } = (await listTplRes.json()) as { templates: Gstr1TemplateRecord[] };
+    assert.equal(allTpls.length, 2);
+    assert.equal(allTpls.find((t) => t.id === tplV20.id)?.status, 'inactive');
+    assert.equal(allTpls.find((t) => t.id === tplV21.id)?.status, 'active');
+
+    // Generate Export #2 with V2.1
+    const export2Res = await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({ financialYear: '2026-27', returnPeriod: '10/2026' }),
+    });
+    assert.equal(export2Res.status, 201);
+    const { exportRecord: export2 } = (await export2Res.json()) as {
+      exportRecord: Gstr1ExportRecord;
+    };
+    assert.equal(export2.templateVersion, 'V2.1');
+
+    // Verify historical Export #1 is STILL completely untouched (still V2.0 workbook!)
+    const dl1AgainRes = await fetch(
+      `${baseUrl}/api/clients/${client1.id}/gstr1/exports/${export1.id}/download`,
+      { headers: { Authorization: `Bearer ${staff.token}` } }
+    );
+    assert.equal(dl1AgainRes.status, 200);
+    const wbHistorical = new ExcelJS.Workbook();
+    await wbHistorical.xlsx.load(
+      Buffer.from(await dl1AgainRes.arrayBuffer()) as unknown as ArrayBuffer
+    );
+    assert.equal(
+      wbHistorical.getWorksheet('b2b,sez,de')!.getCell('A1').value,
+      'Summary For B2B, SEZ, DE (4A, 4B, 6B, 6C) - V2.0',
+      'Activating V2.1 must NEVER overwrite historical Export #1'
+    );
+
+    const dl2Res = await fetch(
+      `${baseUrl}/api/clients/${client1.id}/gstr1/exports/${export2.id}/download`,
+      { headers: { Authorization: `Bearer ${staff.token}` } }
+    );
+    const wbNew = new ExcelJS.Workbook();
+    await wbNew.xlsx.load(Buffer.from(await dl2Res.arrayBuffer()) as unknown as ArrayBuffer);
+    assert.equal(
+      wbNew.getWorksheet('b2b,sez,de')!.getCell('A1').value,
+      'Summary For B2B, SEZ, DE (4A, 4B, 6B, 6C) - V2.1'
+    );
+
+    // Deactivate V2.1 -> verify export is blocked when no template is active, then re-activate V2.0
+    const deactRes = await fetch(`${baseUrl}/api/admin/gstr1/templates/${tplV21.id}/deactivate`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    assert.equal(deactRes.status, 200);
+
+    const noTplExportRes = await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({ financialYear: '2026-27', returnPeriod: '10/2026' }),
+    });
+    assert.equal(noTplExportRes.status, 400);
+
+    const reactRes = await fetch(`${baseUrl}/api/admin/gstr1/templates/${tplV20.id}/activate`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    assert.equal(reactRes.status, 200);
+
+    console.log(
+      '11. GSTR-1 Preparation module tests (classification, rate/HSN aggregation, Credit/Debit Notes, template preservation, isolation & live progress) PASSED!'
+    );
+  } finally {
+    if (httpServer) {
+      await new Promise<void>((resolve) => httpServer!.close(() => resolve()));
+    }
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+runGstr1ModuleTests().catch((err) => {
+  console.error('GSTR-1 module test failed:', err);
+  process.exit(1);
+});

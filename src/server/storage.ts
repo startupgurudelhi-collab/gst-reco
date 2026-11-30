@@ -6,8 +6,11 @@ import type {
   AppSettings,
   BusyExportRecord,
   ClientRecord,
+  CreditDebitNoteRecord,
   DocumentBatch,
   ExtractedInvoice,
+  Gstr1ExportRecord,
+  Gstr1TemplateRecord,
   ReconciliationRun,
   UserRecord,
 } from '../shared/types.ts';
@@ -27,7 +30,10 @@ export interface DatabaseState {
   clients: ClientRecord[];
   batches: DocumentBatch[];
   invoices: ExtractedInvoice[];
+  creditDebitNotes: CreditDebitNoteRecord[];
   exports: BusyExportRecord[];
+  gstr1Templates: Gstr1TemplateRecord[];
+  gstr1Exports: Gstr1ExportRecord[];
   reconciliations: ReconciliationRun[];
   settings: AppSettings;
 }
@@ -37,7 +43,10 @@ const DEFAULT_STATE: DatabaseState = {
   clients: [],
   batches: [],
   invoices: [],
+  creditDebitNotes: [],
   exports: [],
+  gstr1Templates: [],
+  gstr1Exports: [],
   reconciliations: [],
   settings: {
     companyName: 'LEGOMARK INDIA',
@@ -50,10 +59,11 @@ export const DATA_DIR = path.resolve(process.env.DATA_DIR || './data');
 export const STORAGE_DIR = path.resolve(process.env.STORAGE_DIR || './storage');
 export const UPLOADS_DIR = path.resolve(STORAGE_DIR, 'uploads');
 export const EXPORTS_DIR = path.resolve(STORAGE_DIR, 'exports');
+export const TEMPLATES_DIR = path.resolve(STORAGE_DIR, 'templates');
 export const DB_FILE_PATH = path.resolve(DATA_DIR, 'store.json');
 
 export function ensureDirectoriesSync(): void {
-  for (const dir of [DATA_DIR, STORAGE_DIR, UPLOADS_DIR, EXPORTS_DIR]) {
+  for (const dir of [DATA_DIR, STORAGE_DIR, UPLOADS_DIR, EXPORTS_DIR, TEMPLATES_DIR]) {
     if (!fsSync.existsSync(dir)) {
       fsSync.mkdirSync(dir, { recursive: true });
     }
@@ -294,7 +304,10 @@ async function loadStateFromDisk(): Promise<DatabaseState> {
       clients: Array.isArray(parsed.clients) ? parsed.clients : [],
       batches: Array.isArray(parsed.batches) ? parsed.batches : [],
       invoices: Array.isArray(parsed.invoices) ? parsed.invoices : [],
+      creditDebitNotes: Array.isArray(parsed.creditDebitNotes) ? parsed.creditDebitNotes : [],
       exports: Array.isArray(parsed.exports) ? parsed.exports : [],
+      gstr1Templates: Array.isArray(parsed.gstr1Templates) ? parsed.gstr1Templates : [],
+      gstr1Exports: Array.isArray(parsed.gstr1Exports) ? parsed.gstr1Exports : [],
       reconciliations: Array.isArray(parsed.reconciliations) ? parsed.reconciliations : [],
       settings: {
         ...DEFAULT_STATE.settings,
@@ -372,8 +385,12 @@ export async function updateDb<T>(mutator: (state: DatabaseState) => Promise<T> 
     await persistStateAtomic(workingCopy);
     cachedState = workingCopy;
   };
-  writeMutex = writeMutex.then(run, run);
-  await writeMutex;
+  const nextOp = writeMutex.then(run, run);
+  writeMutex = nextOp.then(
+    () => undefined,
+    () => undefined
+  );
+  await nextOp;
   return result;
 }
 

@@ -5,8 +5,11 @@ import type {
   AppSettings,
   BusyExportRecord,
   ClientRecord,
+  CreditDebitNoteRecord,
   DocumentBatch,
   ExtractedInvoice,
+  Gstr1ExportRecord,
+  Gstr1TemplateRecord,
   InvoiceLineItem,
   PortalSourceFormat,
   ReconciliationResultRow,
@@ -196,6 +199,10 @@ export async function loadStateFromPg(executor: Pick<PgClientLike, 'query'>): Pr
     runsRes,
     rowsRes,
     settingsRes,
+    notesRes,
+    noteItemsRes,
+    templatesRes,
+    gstr1ExportsRes,
   ] = await Promise.all([
     executor.query<Record<string, unknown>>('SELECT * FROM users ORDER BY created_at ASC, id ASC'),
     executor.query<{ user_id: string; client_id: string }>(
@@ -221,6 +228,18 @@ export async function loadStateFromPg(executor: Pick<PgClientLike, 'query'>): Pr
       'SELECT * FROM reconciliation_rows ORDER BY run_id ASC, row_order ASC, id ASC'
     ),
     executor.query<Record<string, unknown>>('SELECT * FROM app_settings WHERE id = 1'),
+    executor.query<Record<string, unknown>>(
+      'SELECT * FROM credit_debit_notes ORDER BY created_at ASC, id ASC'
+    ),
+    executor.query<Record<string, unknown>>(
+      'SELECT * FROM credit_debit_note_items ORDER BY note_id ASC, sl_no ASC, id ASC'
+    ),
+    executor.query<Record<string, unknown>>(
+      'SELECT * FROM gstr1_templates ORDER BY uploaded_at ASC, id ASC'
+    ),
+    executor.query<Record<string, unknown>>(
+      'SELECT * FROM gstr1_exports ORDER BY created_at ASC, id ASC'
+    ),
   ]);
 
   const assignmentsByUser = new Map<string, string[]>();
@@ -265,11 +284,18 @@ export async function loadStateFromPg(executor: Pick<PgClientLike, 'query'>): Pr
     storedFilePath: String(r.stored_file_path),
     fileSizeBytes: Number(r.file_size_bytes || 0),
     pageCount: Number(r.page_count || 0),
+    ...(r.processed_pages !== null && r.processed_pages !== undefined
+      ? { processedPages: Number(r.processed_pages) }
+      : {}),
+    ...(r.processing_stage ? { processingStage: String(r.processing_stage) } : {}),
     status: r.status as DocumentBatch['status'],
     ...(r.error_message ? { errorMessage: String(r.error_message) } : {}),
     ...(r.model_used ? { modelUsed: String(r.model_used) } : {}),
     ...(r.attempted_model ? { attemptedModel: String(r.attempted_model) } : {}),
     ...(r.alternative_model ? { alternativeModel: String(r.alternative_model) } : {}),
+    ...(Array.isArray(r.chunk_states) && r.chunk_states.length > 0
+      ? { chunks: r.chunk_states as DocumentBatch['chunks'] }
+      : {}),
     invoiceCount: Number(r.invoice_count || 0),
     uploadedBy: r.uploaded_by ? String(r.uploaded_by) : '',
     createdAt: toIsoString(r.created_at),
@@ -349,6 +375,26 @@ export async function loadStateFromPg(executor: Pick<PgClientLike, 'query'>): Pr
     ...(r.verified_by ? { verifiedBy: String(r.verified_by) } : {}),
     ...(r.verified_at ? { verifiedAt: toIsoString(r.verified_at) } : {}),
     ...(r.notes !== null && r.notes !== undefined ? { notes: String(r.notes) } : {}),
+    ...(r.gstr1_supply_type ? { gstr1SupplyType: r.gstr1_supply_type as ExtractedInvoice['gstr1SupplyType'] } : {}),
+    ...(r.ecommerce_gstin ? { ecommerceGstin: String(r.ecommerce_gstin) } : {}),
+    ...(r.applicable_tax_rate_pct !== null && r.applicable_tax_rate_pct !== undefined
+      ? { applicableTaxRatePct: toCleanRate(r.applicable_tax_rate_pct) }
+      : {}),
+    ...(r.original_extracted_snapshot && typeof r.original_extracted_snapshot === 'object'
+      ? {
+          originalExtractedSnapshot:
+            r.original_extracted_snapshot as ExtractedInvoice['originalExtractedSnapshot'],
+        }
+      : {}),
+    ...(r.tax_discrepancy_resolution && typeof r.tax_discrepancy_resolution === 'object'
+      ? {
+          taxDiscrepancyResolution:
+            r.tax_discrepancy_resolution as ExtractedInvoice['taxDiscrepancyResolution'],
+        }
+      : {}),
+    ...(Array.isArray(r.resolution_history) && r.resolution_history.length > 0
+      ? { resolutionHistory: r.resolution_history as ExtractedInvoice['resolutionHistory'] }
+      : {}),
     createdAt: toIsoString(r.created_at),
     updatedAt: toIsoString(r.updated_at),
   }));
@@ -409,6 +455,119 @@ export async function loadStateFromPg(executor: Pick<PgClientLike, 'query'>): Pr
     createdAt: toIsoString(r.created_at),
   }));
 
+  const itemsByNote = new Map<string, InvoiceLineItem[]>();
+  for (const r of noteItemsRes.rows) {
+    const noteId = String(r.note_id);
+    const list = itemsByNote.get(noteId) || [];
+    list.push({
+      id: String(r.id),
+      slNo: Number(r.sl_no),
+      description: String(r.description),
+      hsnCode: String(r.hsn_code || ''),
+      quantity: toCleanQty(r.quantity),
+      units: String(r.units || 'NOS'),
+      rate: toFixed2(r.rate),
+      discount: toFixed2(r.discount),
+      taxableValue: toFixed2(r.taxable_value),
+      gstRate: toCleanRate(r.gst_rate),
+      cgstRate: toCleanRate(r.cgst_rate),
+      cgstAmount: toFixed2(r.cgst_amount),
+      sgstRate: toCleanRate(r.sgst_rate),
+      sgstAmount: toFixed2(r.sgst_amount),
+      igstRate: toCleanRate(r.igst_rate),
+      igstAmount: toFixed2(r.igst_amount),
+      cessAmount: toFixed2(r.cess_amount),
+      lineTotal: toFixed2(r.line_total),
+    });
+    itemsByNote.set(noteId, list);
+  }
+
+  const creditDebitNotes: CreditDebitNoteRecord[] = notesRes.rows.map((r) => ({
+    id: String(r.id),
+    batchId: String(r.batch_id),
+    clientId: String(r.client_id),
+    noteType: r.note_type as CreditDebitNoteRecord['noteType'],
+    financialYear: String(r.financial_year),
+    returnPeriod: String(r.return_period),
+    pageStart: Number(r.page_start || 1),
+    pageEnd: Number(r.page_end || 1),
+    noteNumber: String(r.note_number),
+    normalizedNoteNo: String(r.normalized_note_no),
+    noteDate: String(r.note_date),
+    originalInvoiceNumber: String(r.original_invoice_number || ''),
+    originalInvoiceDate: String(r.original_invoice_date || ''),
+    noteReason: String(r.note_reason || ''),
+    supplierName: String(r.supplier_name || ''),
+    supplierGstin: String(r.supplier_gstin || ''),
+    receiverName: String(r.receiver_name || ''),
+    receiverGstin: String(r.receiver_gstin || ''),
+    placeOfSupply: String(r.place_of_supply || ''),
+    supplyClassification: (r.supply_classification || 'auto') as CreditDebitNoteRecord['supplyClassification'],
+    taxTreatment: r.tax_treatment as CreditDebitNoteRecord['taxTreatment'],
+    reverseCharge: Boolean(r.reverse_charge),
+    preGst: Boolean(r.pre_gst),
+    additionalCharges: toFixed2(r.additional_charges),
+    discountTotal: toFixed2(r.discount_total),
+    roundOff: toFixed2(r.round_off),
+    aiTaxableTotal: toFixed2(r.ai_taxable_total),
+    aiCgstTotal: toFixed2(r.ai_cgst_total),
+    aiSgstTotal: toFixed2(r.ai_sgst_total),
+    aiIgstTotal: toFixed2(r.ai_igst_total),
+    aiCessTotal: toFixed2(r.ai_cess_total),
+    aiNoteTotal: toFixed2(r.ai_note_total),
+    computedTaxableTotal: toFixed2(r.computed_taxable_total),
+    computedCgstTotal: toFixed2(r.computed_cgst_total),
+    computedSgstTotal: toFixed2(r.computed_sgst_total),
+    computedIgstTotal: toFixed2(r.computed_igst_total),
+    computedCessTotal: toFixed2(r.computed_cess_total),
+    computedNoteTotal: toFixed2(r.computed_note_total),
+    items: itemsByNote.get(String(r.id)) || [],
+    validationIssues: Array.isArray(r.validation_issues)
+      ? (r.validation_issues as CreditDebitNoteRecord['validationIssues'])
+      : [],
+    reviewStatus: r.review_status as CreditDebitNoteRecord['reviewStatus'],
+    humanVerified: Boolean(r.human_verified),
+    ...(r.verified_by ? { verifiedBy: String(r.verified_by) } : {}),
+    ...(r.verified_at ? { verifiedAt: toIsoString(r.verified_at) } : {}),
+    ...(r.notes !== null && r.notes !== undefined ? { notes: String(r.notes) } : {}),
+    createdAt: toIsoString(r.created_at),
+    updatedAt: toIsoString(r.updated_at),
+  }));
+
+  const gstr1Templates: Gstr1TemplateRecord[] = templatesRes.rows.map((r) => ({
+    id: String(r.id),
+    filename: String(r.filename),
+    version: String(r.version),
+    storedFilePath: String(r.stored_file_path),
+    fileSizeBytes: Number(r.file_size_bytes || 0),
+    status: r.status as Gstr1TemplateRecord['status'],
+    validatedSheets: Array.isArray(r.validated_sheets)
+      ? (r.validated_sheets as Gstr1TemplateRecord['validatedSheets'])
+      : [],
+    validationSummary:
+      r.validation_summary && typeof r.validation_summary === 'object'
+        ? (r.validation_summary as Gstr1TemplateRecord['validationSummary'])
+        : { allSheetNames: [] },
+    uploadedBy: r.uploaded_by ? String(r.uploaded_by) : '',
+    uploadedAt: toIsoString(r.uploaded_at),
+    ...(r.activated_at ? { activatedAt: toIsoString(r.activated_at) } : {}),
+    ...(r.deactivated_at ? { deactivatedAt: toIsoString(r.deactivated_at) } : {}),
+  }));
+
+  const gstr1Exports: Gstr1ExportRecord[] = gstr1ExportsRes.rows.map((r) => ({
+    id: String(r.id),
+    clientId: String(r.client_id),
+    financialYear: String(r.financial_year),
+    returnPeriod: String(r.return_period),
+    templateId: r.template_id ? String(r.template_id) : '',
+    templateVersion: String(r.template_version || ''),
+    filename: String(r.filename),
+    storedFilePath: String(r.stored_file_path),
+    summary: r.summary as Gstr1ExportRecord['summary'],
+    generatedBy: r.generated_by ? String(r.generated_by) : '',
+    createdAt: toIsoString(r.created_at),
+  }));
+
   const sRow = settingsRes.rows[0];
   const settings: AppSettings = sRow
     ? {
@@ -419,6 +578,7 @@ export async function loadStateFromPg(executor: Pick<PgClientLike, 'query'>): Pr
         backupRetentionDays: Number(
           sRow.backup_retention_days ?? DEFAULT_SETTINGS.backupRetentionDays
         ),
+        ...(sRow.gstr1_rules ? { gstr1Rules: sRow.gstr1_rules as AppSettings['gstr1Rules'] } : {}),
       }
     : { ...DEFAULT_SETTINGS };
 
@@ -427,7 +587,10 @@ export async function loadStateFromPg(executor: Pick<PgClientLike, 'query'>): Pr
     clients,
     batches,
     invoices,
+    creditDebitNotes,
     exports: exportsList,
+    gstr1Templates,
+    gstr1Exports,
     reconciliations,
     settings,
   };
@@ -466,6 +629,12 @@ export async function applyStateDiffToPg(
   const afterExports = indexById(after.exports);
   const beforeRuns = indexById(before.reconciliations);
   const afterRuns = indexById(after.reconciliations);
+  const beforeNotes = indexById(before.creditDebitNotes || []);
+  const afterNotes = indexById(after.creditDebitNotes || []);
+  const beforeTemplates = indexById(before.gstr1Templates || []);
+  const afterTemplates = indexById(after.gstr1Templates || []);
+  const beforeGstr1Exports = indexById(before.gstr1Exports || []);
+  const afterGstr1Exports = indexById(after.gstr1Exports || []);
 
   // 1. Upsert users (without assignments yet, since clients might be newly inserted below)
   for (const u of after.users) {
@@ -556,10 +725,10 @@ export async function applyStateDiffToPg(
     await client.query(
       `INSERT INTO document_batches (
          id, client_id, category, financial_year, return_period, original_filename,
-         stored_file_path, file_size_bytes, page_count, status, error_message,
-         model_used, attempted_model, alternative_model,
-         invoice_count, uploaded_by, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+         stored_file_path, file_size_bytes, page_count, processed_pages, processing_stage,
+         status, error_message, model_used, attempted_model, alternative_model,
+         chunk_states, invoice_count, uploaded_by, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb, $18, $19, $20, $21)
        ON CONFLICT (id) DO UPDATE SET
          category = EXCLUDED.category,
          financial_year = EXCLUDED.financial_year,
@@ -568,11 +737,14 @@ export async function applyStateDiffToPg(
          stored_file_path = EXCLUDED.stored_file_path,
          file_size_bytes = EXCLUDED.file_size_bytes,
          page_count = EXCLUDED.page_count,
+         processed_pages = EXCLUDED.processed_pages,
+         processing_stage = EXCLUDED.processing_stage,
          status = EXCLUDED.status,
          error_message = EXCLUDED.error_message,
          model_used = EXCLUDED.model_used,
          attempted_model = EXCLUDED.attempted_model,
          alternative_model = EXCLUDED.alternative_model,
+         chunk_states = EXCLUDED.chunk_states,
          invoice_count = EXCLUDED.invoice_count,
          updated_at = EXCLUDED.updated_at`,
       [
@@ -585,11 +757,14 @@ export async function applyStateDiffToPg(
         b.storedFilePath,
         b.fileSizeBytes,
         b.pageCount,
+        b.processedPages ?? 0,
+        b.processingStage ?? null,
         b.status,
         b.errorMessage ?? null,
         b.modelUsed ?? null,
         b.attemptedModel ?? null,
         b.alternativeModel ?? null,
+        JSON.stringify(b.chunks || []),
         b.invoiceCount,
         toNullableUuid(b.uploadedBy, validUserIds),
         b.createdAt,
@@ -613,6 +788,8 @@ export async function applyStateDiffToPg(
          ai_taxable_total, ai_cgst_total, ai_sgst_total, ai_igst_total, ai_cess_total, ai_invoice_total,
          computed_taxable_total, computed_cgst_total, computed_sgst_total, computed_igst_total, computed_cess_total, computed_invoice_total,
          validation_issues, review_status, human_verified, verified_by, verified_at, notes,
+         gstr1_supply_type, ecommerce_gstin, applicable_tax_rate_pct,
+         original_extracted_snapshot, tax_discrepancy_resolution, resolution_history,
          created_at, updated_at
        ) VALUES (
          $1, $2, $3, $4, $5, $6,
@@ -623,7 +800,9 @@ export async function applyStateDiffToPg(
          $25, $26, $27, $28, $29, $30,
          $31, $32, $33, $34, $35, $36,
          $37::jsonb, $38, $39, $40, $41, $42,
-         $43, $44
+         $43, $44, $45,
+         $46::jsonb, $47::jsonb, $48::jsonb,
+         $49, $50
        )
        ON CONFLICT (id) DO UPDATE SET
          batch_id = EXCLUDED.batch_id,
@@ -666,6 +845,12 @@ export async function applyStateDiffToPg(
          verified_by = EXCLUDED.verified_by,
          verified_at = EXCLUDED.verified_at,
          notes = EXCLUDED.notes,
+         gstr1_supply_type = EXCLUDED.gstr1_supply_type,
+         ecommerce_gstin = EXCLUDED.ecommerce_gstin,
+         applicable_tax_rate_pct = EXCLUDED.applicable_tax_rate_pct,
+         original_extracted_snapshot = EXCLUDED.original_extracted_snapshot,
+         tax_discrepancy_resolution = EXCLUDED.tax_discrepancy_resolution,
+         resolution_history = EXCLUDED.resolution_history,
          updated_at = EXCLUDED.updated_at`,
       [
         inv.id,
@@ -710,6 +895,12 @@ export async function applyStateDiffToPg(
         toNullableUuid(inv.verifiedBy, validUserIds),
         inv.verifiedAt ?? null,
         inv.notes ?? null,
+        inv.gstr1SupplyType ?? null,
+        inv.ecommerceGstin ?? null,
+        inv.applicableTaxRatePct ? toNumericParam(inv.applicableTaxRatePct) : null,
+        inv.originalExtractedSnapshot ? JSON.stringify(inv.originalExtractedSnapshot) : null,
+        inv.taxDiscrepancyResolution ? JSON.stringify(inv.taxDiscrepancyResolution) : null,
+        JSON.stringify(inv.resolutionHistory || []),
         inv.createdAt,
         inv.updatedAt,
       ]
@@ -907,7 +1098,274 @@ export async function applyStateDiffToPg(
     }
   }
 
+  // 7b. Upsert credit_debit_notes + credit_debit_note_items
+  for (const note of after.creditDebitNotes || []) {
+    const prev = beforeNotes.get(note.id);
+    if (prev && sameJson(prev, note)) continue;
+
+    await client.query(
+      `INSERT INTO credit_debit_notes (
+         id, batch_id, client_id, note_type, financial_year, return_period,
+         page_start, page_end, note_number, normalized_note_no, note_date,
+         original_invoice_number, original_invoice_date, note_reason,
+         supplier_name, supplier_gstin, receiver_name, receiver_gstin,
+         place_of_supply, supply_classification, tax_treatment, reverse_charge, pre_gst,
+         additional_charges, discount_total, round_off,
+         ai_taxable_total, ai_cgst_total, ai_sgst_total, ai_igst_total, ai_cess_total, ai_note_total,
+         computed_taxable_total, computed_cgst_total, computed_sgst_total, computed_igst_total, computed_cess_total, computed_note_total,
+         validation_issues, review_status, human_verified, verified_by, verified_at, notes,
+         created_at, updated_at
+       ) VALUES (
+         $1, $2, $3, $4, $5, $6,
+         $7, $8, $9, $10, $11,
+         $12, $13, $14,
+         $15, $16, $17, $18,
+         $19, $20, $21, $22, $23,
+         $24, $25, $26,
+         $27, $28, $29, $30, $31, $32,
+         $33, $34, $35, $36, $37, $38,
+         $39::jsonb, $40, $41, $42, $43, $44,
+         $45, $46
+       )
+       ON CONFLICT (id) DO UPDATE SET
+         batch_id = EXCLUDED.batch_id,
+         note_type = EXCLUDED.note_type,
+         financial_year = EXCLUDED.financial_year,
+         return_period = EXCLUDED.return_period,
+         page_start = EXCLUDED.page_start,
+         page_end = EXCLUDED.page_end,
+         note_number = EXCLUDED.note_number,
+         normalized_note_no = EXCLUDED.normalized_note_no,
+         note_date = EXCLUDED.note_date,
+         original_invoice_number = EXCLUDED.original_invoice_number,
+         original_invoice_date = EXCLUDED.original_invoice_date,
+         note_reason = EXCLUDED.note_reason,
+         supplier_name = EXCLUDED.supplier_name,
+         supplier_gstin = EXCLUDED.supplier_gstin,
+         receiver_name = EXCLUDED.receiver_name,
+         receiver_gstin = EXCLUDED.receiver_gstin,
+         place_of_supply = EXCLUDED.place_of_supply,
+         supply_classification = EXCLUDED.supply_classification,
+         tax_treatment = EXCLUDED.tax_treatment,
+         reverse_charge = EXCLUDED.reverse_charge,
+         pre_gst = EXCLUDED.pre_gst,
+         additional_charges = EXCLUDED.additional_charges,
+         discount_total = EXCLUDED.discount_total,
+         round_off = EXCLUDED.round_off,
+         ai_taxable_total = EXCLUDED.ai_taxable_total,
+         ai_cgst_total = EXCLUDED.ai_cgst_total,
+         ai_sgst_total = EXCLUDED.ai_sgst_total,
+         ai_igst_total = EXCLUDED.ai_igst_total,
+         ai_cess_total = EXCLUDED.ai_cess_total,
+         ai_note_total = EXCLUDED.ai_note_total,
+         computed_taxable_total = EXCLUDED.computed_taxable_total,
+         computed_cgst_total = EXCLUDED.computed_cgst_total,
+         computed_sgst_total = EXCLUDED.computed_sgst_total,
+         computed_igst_total = EXCLUDED.computed_igst_total,
+         computed_cess_total = EXCLUDED.computed_cess_total,
+         computed_note_total = EXCLUDED.computed_note_total,
+         validation_issues = EXCLUDED.validation_issues,
+         review_status = EXCLUDED.review_status,
+         human_verified = EXCLUDED.human_verified,
+         verified_by = EXCLUDED.verified_by,
+         verified_at = EXCLUDED.verified_at,
+         notes = EXCLUDED.notes,
+         updated_at = EXCLUDED.updated_at`,
+      [
+        note.id,
+        note.batchId,
+        note.clientId,
+        note.noteType,
+        note.financialYear,
+        note.returnPeriod,
+        note.pageStart,
+        note.pageEnd,
+        note.noteNumber,
+        note.normalizedNoteNo,
+        note.noteDate,
+        note.originalInvoiceNumber,
+        note.originalInvoiceDate,
+        note.noteReason,
+        note.supplierName,
+        note.supplierGstin,
+        note.receiverName,
+        note.receiverGstin,
+        note.placeOfSupply,
+        note.supplyClassification,
+        note.taxTreatment,
+        note.reverseCharge,
+        note.preGst,
+        toNumericParam(note.additionalCharges),
+        toNumericParam(note.discountTotal),
+        toNumericParam(note.roundOff),
+        toNumericParam(note.aiTaxableTotal),
+        toNumericParam(note.aiCgstTotal),
+        toNumericParam(note.aiSgstTotal),
+        toNumericParam(note.aiIgstTotal),
+        toNumericParam(note.aiCessTotal),
+        toNumericParam(note.aiNoteTotal),
+        toNumericParam(note.computedTaxableTotal),
+        toNumericParam(note.computedCgstTotal),
+        toNumericParam(note.computedSgstTotal),
+        toNumericParam(note.computedIgstTotal),
+        toNumericParam(note.computedCessTotal),
+        toNumericParam(note.computedNoteTotal),
+        JSON.stringify(note.validationIssues || []),
+        note.reviewStatus,
+        note.humanVerified,
+        toNullableUuid(note.verifiedBy, validUserIds),
+        note.verifiedAt ?? null,
+        note.notes ?? null,
+        note.createdAt,
+        note.updatedAt,
+      ]
+    );
+
+    if (!prev || !sameJson(prev.items, note.items)) {
+      const nextItemIds = new Set(note.items.map((it) => it.id));
+      for (const oldItem of prev?.items || []) {
+        if (!nextItemIds.has(oldItem.id)) {
+          await client.query('DELETE FROM credit_debit_note_items WHERE id = $1', [oldItem.id]);
+        }
+      }
+      for (const it of note.items) {
+        await client.query(
+          `INSERT INTO credit_debit_note_items (
+             id, note_id, sl_no, description, hsn_code, quantity, units, rate, discount,
+             taxable_value, gst_rate, cgst_rate, cgst_amount, sgst_rate, sgst_amount,
+             igst_rate, igst_amount, cess_amount, line_total
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6, $7, $8, $9,
+             $10, $11, $12, $13, $14, $15,
+             $16, $17, $18, $19
+           )
+           ON CONFLICT (id) DO UPDATE SET
+             sl_no = EXCLUDED.sl_no,
+             description = EXCLUDED.description,
+             hsn_code = EXCLUDED.hsn_code,
+             quantity = EXCLUDED.quantity,
+             units = EXCLUDED.units,
+             rate = EXCLUDED.rate,
+             discount = EXCLUDED.discount,
+             taxable_value = EXCLUDED.taxable_value,
+             gst_rate = EXCLUDED.gst_rate,
+             cgst_rate = EXCLUDED.cgst_rate,
+             cgst_amount = EXCLUDED.cgst_amount,
+             sgst_rate = EXCLUDED.sgst_rate,
+             sgst_amount = EXCLUDED.sgst_amount,
+             igst_rate = EXCLUDED.igst_rate,
+             igst_amount = EXCLUDED.igst_amount,
+             cess_amount = EXCLUDED.cess_amount,
+             line_total = EXCLUDED.line_total`,
+          [
+            it.id,
+            note.id,
+            it.slNo,
+            it.description,
+            it.hsnCode,
+            toNumericParam(it.quantity),
+            it.units,
+            toNumericParam(it.rate),
+            toNumericParam(it.discount),
+            toNumericParam(it.taxableValue),
+            toNumericParam(it.gstRate),
+            toNumericParam(it.cgstRate),
+            toNumericParam(it.cgstAmount),
+            toNumericParam(it.sgstRate),
+            toNumericParam(it.sgstAmount),
+            toNumericParam(it.igstRate),
+            toNumericParam(it.igstAmount),
+            toNumericParam(it.cessAmount),
+            toNumericParam(it.lineTotal),
+          ]
+        );
+      }
+    }
+  }
+
+  // 7c. Upsert gstr1_templates
+  for (const tpl of after.gstr1Templates || []) {
+    const prev = beforeTemplates.get(tpl.id);
+    if (prev && sameJson(prev, tpl)) continue;
+
+    await client.query(
+      `INSERT INTO gstr1_templates (
+         id, filename, version, stored_file_path, file_size_bytes, status,
+         validated_sheets, validation_summary, uploaded_by, uploaded_at, activated_at, deactivated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9, $10, $11, $12)
+       ON CONFLICT (id) DO UPDATE SET
+         filename = EXCLUDED.filename,
+         version = EXCLUDED.version,
+         stored_file_path = EXCLUDED.stored_file_path,
+         file_size_bytes = EXCLUDED.file_size_bytes,
+         status = EXCLUDED.status,
+         validated_sheets = EXCLUDED.validated_sheets,
+         validation_summary = EXCLUDED.validation_summary,
+         activated_at = EXCLUDED.activated_at,
+         deactivated_at = EXCLUDED.deactivated_at`,
+      [
+        tpl.id,
+        tpl.filename,
+        tpl.version,
+        tpl.storedFilePath,
+        tpl.fileSizeBytes,
+        tpl.status,
+        JSON.stringify(tpl.validatedSheets || []),
+        JSON.stringify(tpl.validationSummary || { allSheetNames: [] }),
+        toNullableUuid(tpl.uploadedBy, validUserIds),
+        tpl.uploadedAt,
+        tpl.activatedAt ?? null,
+        tpl.deactivatedAt ?? null,
+      ]
+    );
+  }
+
+  // 7d. Upsert gstr1_exports
+  for (const exp of after.gstr1Exports || []) {
+    const prev = beforeGstr1Exports.get(exp.id);
+    if (prev && sameJson(prev, exp)) continue;
+
+    await client.query(
+      `INSERT INTO gstr1_exports (
+         id, client_id, financial_year, return_period, template_id, template_version,
+         filename, stored_file_path, summary, generated_by, created_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)
+       ON CONFLICT (id) DO UPDATE SET
+         filename = EXCLUDED.filename,
+         stored_file_path = EXCLUDED.stored_file_path,
+         summary = EXCLUDED.summary`,
+      [
+        exp.id,
+        exp.clientId,
+        exp.financialYear,
+        exp.returnPeriod,
+        toNullableUuid(exp.templateId),
+        exp.templateVersion,
+        exp.filename,
+        exp.storedFilePath,
+        JSON.stringify(exp.summary),
+        toNullableUuid(exp.generatedBy, validUserIds),
+        exp.createdAt,
+      ]
+    );
+  }
+
   // 8. Delete explicitly removed records in child-first order
+  for (const oldGstr1Exp of before.gstr1Exports || []) {
+    if (!afterGstr1Exports.has(oldGstr1Exp.id)) {
+      await client.query('DELETE FROM gstr1_exports WHERE id = $1', [oldGstr1Exp.id]);
+    }
+  }
+  for (const oldTpl of before.gstr1Templates || []) {
+    if (!afterTemplates.has(oldTpl.id)) {
+      await client.query('DELETE FROM gstr1_templates WHERE id = $1', [oldTpl.id]);
+    }
+  }
+  for (const oldNote of before.creditDebitNotes || []) {
+    if (!afterNotes.has(oldNote.id)) {
+      await client.query('DELETE FROM credit_debit_notes WHERE id = $1', [oldNote.id]);
+    }
+  }
   for (const oldRun of before.reconciliations) {
     if (!afterRuns.has(oldRun.id)) {
       await client.query('DELETE FROM reconciliation_runs WHERE id = $1', [oldRun.id]);
@@ -942,17 +1400,19 @@ export async function applyStateDiffToPg(
   // 9. Update app_settings if changed
   if (!sameJson(before.settings, after.settings)) {
     await client.query(
-      `INSERT INTO app_settings (id, company_name, default_round_off_tolerance, backup_retention_days, updated_at)
-       VALUES (1, $1, $2, $3, NOW())
+      `INSERT INTO app_settings (id, company_name, default_round_off_tolerance, backup_retention_days, gstr1_rules, updated_at)
+       VALUES (1, $1, $2, $3, $4::jsonb, NOW())
        ON CONFLICT (id) DO UPDATE SET
          company_name = EXCLUDED.company_name,
          default_round_off_tolerance = EXCLUDED.default_round_off_tolerance,
          backup_retention_days = EXCLUDED.backup_retention_days,
+         gstr1_rules = EXCLUDED.gstr1_rules,
          updated_at = NOW()`,
       [
         after.settings.companyName,
         toNumericParam(after.settings.defaultRoundOffTolerance),
         after.settings.backupRetentionDays,
+        after.settings.gstr1Rules ? JSON.stringify(after.settings.gstr1Rules) : null,
       ]
     );
   }
@@ -1008,7 +1468,10 @@ export async function migrateLegacyJsonStoreToPgIfEmpty(
     clients: Array.isArray(parsed.clients) ? parsed.clients : [],
     batches: Array.isArray(parsed.batches) ? parsed.batches : [],
     invoices: Array.isArray(parsed.invoices) ? parsed.invoices : [],
+    creditDebitNotes: Array.isArray(parsed.creditDebitNotes) ? parsed.creditDebitNotes : [],
     exports: Array.isArray(parsed.exports) ? parsed.exports : [],
+    gstr1Templates: Array.isArray(parsed.gstr1Templates) ? parsed.gstr1Templates : [],
+    gstr1Exports: Array.isArray(parsed.gstr1Exports) ? parsed.gstr1Exports : [],
     reconciliations: Array.isArray(parsed.reconciliations) ? parsed.reconciliations : [],
     settings: {
       ...DEFAULT_SETTINGS,
@@ -1021,7 +1484,10 @@ export async function migrateLegacyJsonStoreToPgIfEmpty(
     legacyState.clients.length > 0 ||
     legacyState.batches.length > 0 ||
     legacyState.invoices.length > 0 ||
+    legacyState.creditDebitNotes.length > 0 ||
     legacyState.exports.length > 0 ||
+    legacyState.gstr1Templates.length > 0 ||
+    legacyState.gstr1Exports.length > 0 ||
     legacyState.reconciliations.length > 0;
 
   if (!legacyHasRecords) {
@@ -1035,7 +1501,10 @@ export async function migrateLegacyJsonStoreToPgIfEmpty(
       current.clients.length > 0 ||
       current.batches.length > 0 ||
       current.invoices.length > 0 ||
+      current.creditDebitNotes.length > 0 ||
       current.exports.length > 0 ||
+      current.gstr1Templates.length > 0 ||
+      current.gstr1Exports.length > 0 ||
       current.reconciliations.length > 0;
 
     if (pgAlreadyPopulated) {

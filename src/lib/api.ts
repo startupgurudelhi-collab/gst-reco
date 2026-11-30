@@ -4,6 +4,7 @@ export interface ApiErrorDetails {
   batchId?: string;
   attemptedModel?: string;
   alternativeModel?: string;
+  validationErrors?: string[];
 }
 
 export class ApiError extends Error {
@@ -13,6 +14,7 @@ export class ApiError extends Error {
   batchId?: string;
   attemptedModel?: string;
   alternativeModel?: string;
+  validationErrors?: string[];
 
   constructor(message: string, status: number, details: ApiErrorDetails = {}) {
     super(message);
@@ -22,6 +24,7 @@ export class ApiError extends Error {
     this.batchId = details.batchId;
     this.attemptedModel = details.attemptedModel;
     this.alternativeModel = details.alternativeModel;
+    this.validationErrors = details.validationErrors;
   }
 }
 
@@ -64,6 +67,10 @@ export async function apiFetch<T>(
         obj && typeof obj.attemptedModel === 'string' ? obj.attemptedModel : undefined,
       alternativeModel:
         obj && typeof obj.alternativeModel === 'string' ? obj.alternativeModel : undefined,
+      validationErrors:
+        obj && Array.isArray(obj.validationErrors)
+          ? obj.validationErrors.map(String)
+          : undefined,
     });
   }
 
@@ -87,6 +94,77 @@ export async function apiFetchBlob(url: string, token: string | null): Promise<B
     throw new ApiError(errMsg, res.status);
   }
   return res.blob();
+}
+
+export interface UploadProgressInfo {
+  loaded: number;
+  total: number;
+  lengthComputable: boolean;
+}
+
+/**
+ * Streams a multipart FormData upload via XMLHttpRequest so large PDFs (up to 50 MB)
+ * are never copied into JS memory and real browser upload byte progress is reported.
+ */
+export function apiUploadWithProgress<T>(
+  url: string,
+  token: string | null,
+  formData: FormData,
+  onUploadProgress?: (info: UploadProgressInfo) => void
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    if (token) {
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    }
+
+    if (xhr.upload && onUploadProgress) {
+      xhr.upload.onprogress = (evt) => {
+        onUploadProgress({
+          loaded: evt.loaded,
+          total: evt.total,
+          lengthComputable: evt.lengthComputable,
+        });
+      };
+    }
+
+    xhr.onload = () => {
+      let data: unknown = null;
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+      } catch {
+        data = null;
+      }
+
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data as T);
+        return;
+      }
+
+      const obj = data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
+      const errMsg =
+        (obj && typeof obj.error === 'string' ? obj.error : null) ||
+        `Upload failed (${xhr.status})`;
+      reject(
+        new ApiError(errMsg, xhr.status, {
+          code: obj && typeof obj.code === 'string' ? obj.code : undefined,
+          retryable: obj && typeof obj.retryable === 'boolean' ? obj.retryable : undefined,
+          batchId: obj && typeof obj.batchId === 'string' ? obj.batchId : undefined,
+        })
+      );
+    };
+
+    xhr.onerror = () => {
+      reject(new ApiError('Network error while uploading PDF. Please retry.', 0));
+    };
+
+    xhr.onabort = () => {
+      reject(new ApiError('PDF upload was cancelled.', 0));
+    };
+
+    xhr.send(formData);
+  });
 }
 
 export function triggerBlobDownload(blob: Blob, filename: string): void {

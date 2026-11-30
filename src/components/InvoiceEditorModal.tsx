@@ -1,9 +1,43 @@
-import { useEffect, useMemo, useState } from 'react';
-import { AlertCircle, AlertTriangle, CheckCircle2, Eye, Plus, Trash2, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  Eye,
+  History,
+  Loader2,
+  PauseCircle,
+  PencilLine,
+  Plus,
+  ShieldCheck,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { apiFetch, apiFetchBlob } from '../lib/api.ts';
-import { recalculateAndValidateInvoice } from '../shared/gstValidator.ts';
-import type { ExtractedInvoice, InvoiceDocType, InvoiceLineItem, TaxTreatment } from '../shared/types.ts';
+import {
+  hasTaxDiscrepancyIssue,
+  recalculateAndValidateInvoice,
+} from '../shared/gstValidator.ts';
+import { GST_STATE_CODE_MAP } from '../shared/gstr1Rules.ts';
+import type {
+  ExtractedInvoice,
+  Gstr1SupplyType,
+  InvoiceDocType,
+  InvoiceLineItem,
+  TaxDiscrepancyResolutionAction,
+  TaxTreatment,
+} from '../shared/types.ts';
 import { ReviewStatusBadge } from './StatusBadge.tsx';
+
+const STATE_POS_OPTIONS = Object.values(GST_STATE_CODE_MAP);
+
+type SavingActionState =
+  | null
+  | 'draft'
+  | 'verify'
+  | 'accept_computed_tax'
+  | 'correct_invoice_values'
+  | 'keep_on_hold';
 
 interface InvoiceEditorModalProps {
   token: string;
@@ -19,16 +53,52 @@ export function InvoiceEditorModal({
   onSaved,
 }: InvoiceEditorModalProps) {
   const [draft, setDraft] = useState<ExtractedInvoice>(() => structuredClone(invoice));
-  const [saving, setSaving] = useState(false);
+  const [savingAction, setSavingAction] = useState<SavingActionState>(null);
   const [error, setError] = useState('');
   const [showPdf, setShowPdf] = useState(false);
   const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
   const [pdfLoading, setPdfLoading] = useState(false);
 
+  // Tax discrepancy resolution reviewer inputs
+  const [activeResolutionMode, setActiveResolutionMode] =
+    useState<TaxDiscrepancyResolutionAction | null>(null);
+  const [acceptReason, setAcceptReason] = useState(
+    invoice.taxDiscrepancyResolution?.action === 'accept_computed_tax'
+      ? invoice.taxDiscrepancyResolution.reason
+      : ''
+  );
+  const [holdReason, setHoldReason] = useState(
+    invoice.taxDiscrepancyResolution?.action === 'keep_on_hold'
+      ? invoice.taxDiscrepancyResolution.reason
+      : ''
+  );
+  const [correctionReason, setCorrectionReason] = useState('');
+  const itemsSectionRef = useRef<HTMLDivElement | null>(null);
+
+  const isBusy = savingAction !== null;
+
   // Live deterministic calculation & validation preview
   const livePreview = useMemo(() => {
     return recalculateAndValidateInvoice(draft);
   }, [draft]);
+
+  const showDiscrepancyPanel = useMemo(() => {
+    return (
+      hasTaxDiscrepancyIssue(livePreview.validationIssues) ||
+      Boolean(invoice.taxDiscrepancyResolution) ||
+      Boolean(draft.taxDiscrepancyResolution) ||
+      (invoice.resolutionHistory && invoice.resolutionHistory.length > 0)
+    );
+  }, [livePreview.validationIssues, invoice.taxDiscrepancyResolution, draft.taxDiscrepancyResolution, invoice.resolutionHistory]);
+
+  const originalPrinted = draft.originalExtractedSnapshot || {
+    aiTaxableTotal: draft.aiTaxableTotal,
+    aiCgstTotal: draft.aiCgstTotal,
+    aiSgstTotal: draft.aiSgstTotal,
+    aiIgstTotal: draft.aiIgstTotal,
+    aiCessTotal: draft.aiCessTotal,
+    aiInvoiceTotal: draft.aiInvoiceTotal,
+  };
 
   useEffect(() => {
     return () => {
@@ -101,13 +171,18 @@ export function InvoiceEditorModal({
   }
 
   async function handleSave(markVerified: boolean) {
+    if (isBusy) return;
     setError('');
+    if (markVerified && livePreview.reviewStatus === 'On Hold') {
+      setError('This invoice is currently On Hold. Resolve the discrepancy before marking it Verified.');
+      return;
+    }
     if (markVerified && livePreview.validationIssues.some((i) => i.severity === 'error')) {
       setError('Resolve all critical errors before marking this invoice as Verified.');
       return;
     }
 
-    setSaving(true);
+    setSavingAction(markVerified ? 'verify' : 'draft');
     try {
       const payload = {
         ...draft,
@@ -125,7 +200,51 @@ export function InvoiceEditorModal({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save invoice changes.');
     } finally {
-      setSaving(false);
+      setSavingAction(null);
+    }
+  }
+
+  async function handleResolveTax(
+    action: TaxDiscrepancyResolutionAction,
+    markVerified: boolean
+  ) {
+    if (isBusy) return;
+    setError('');
+
+    if (action === 'accept_computed_tax' && acceptReason.trim().length < 5) {
+      setError(
+        'Please enter a mandatory reviewer reason (at least 5 characters) before accepting computed tax.'
+      );
+      return;
+    }
+
+    setSavingAction(action);
+    try {
+      const reason =
+        action === 'accept_computed_tax'
+          ? acceptReason.trim()
+          : action === 'keep_on_hold'
+            ? holdReason.trim()
+            : correctionReason.trim();
+
+      const res = await apiFetch<{ invoice: ExtractedInvoice }>(
+        `/api/clients/${invoice.clientId}/invoices/${invoice.id}/resolve-tax`,
+        token,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            action,
+            reason,
+            markVerified,
+            invoice: action === 'correct_invoice_values' ? draft : undefined,
+          }),
+        }
+      );
+      onSaved(res.invoice);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to apply tax discrepancy resolution.');
+    } finally {
+      setSavingAction(null);
     }
   }
 
@@ -228,6 +347,279 @@ export function InvoiceEditorModal({
                 </ul>
               )}
             </div>
+
+            {/* Reviewer-Controlled Tax Discrepancy Resolution Panel (All 3 Options) */}
+            {showDiscrepancyPanel && (
+              <div className="rounded border border-amber-300 bg-amber-50/60 p-4 space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-semibold uppercase tracking-wide text-[#0F2544]">
+                      Tax Discrepancy Resolution (Reviewer Controlled)
+                    </h4>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Original PDF-extracted values are preserved immutably. Choose an explicit resolution below; computed tax is never auto-accepted.
+                    </p>
+                  </div>
+                  {draft.taxDiscrepancyResolution && (
+                    <span className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-[#0F2544]">
+                      Current Resolution:{' '}
+                      {draft.taxDiscrepancyResolution.action === 'accept_computed_tax'
+                        ? 'Accepted Computed Tax'
+                        : draft.taxDiscrepancyResolution.action === 'correct_invoice_values'
+                          ? 'Corrected Invoice Values'
+                          : 'Kept On Hold'}
+                    </span>
+                  )}
+                </div>
+
+                {/* Printed vs Computed Side-by-Side Comparison */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="rounded border border-slate-200 bg-white p-3 space-y-1">
+                    <div className="font-semibold text-slate-700">
+                      Original PDF-Extracted (Printed) Values
+                    </div>
+                    <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 font-mono tabular-nums text-slate-600">
+                      <span>Taxable:</span>
+                      <span className="text-right">₹{originalPrinted.aiTaxableTotal}</span>
+                      <span>CGST:</span>
+                      <span className="text-right">₹{originalPrinted.aiCgstTotal}</span>
+                      <span>SGST:</span>
+                      <span className="text-right">₹{originalPrinted.aiSgstTotal}</span>
+                      <span>IGST:</span>
+                      <span className="text-right">₹{originalPrinted.aiIgstTotal}</span>
+                      <span className="font-semibold text-slate-800">Printed Payable:</span>
+                      <span className="text-right font-semibold text-slate-800">
+                        ₹{originalPrinted.aiInvoiceTotal}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="rounded border border-[#0F2544]/20 bg-white p-3 space-y-1">
+                    <div className="font-semibold text-[#0F2544]">
+                      Deterministic Computed GST Values
+                    </div>
+                    <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 font-mono tabular-nums text-slate-700">
+                      <span>Taxable:</span>
+                      <span className="text-right">₹{livePreview.computedTaxableTotal}</span>
+                      <span>CGST:</span>
+                      <span className="text-right">₹{livePreview.computedCgstTotal}</span>
+                      <span>SGST:</span>
+                      <span className="text-right">₹{livePreview.computedSgstTotal}</span>
+                      <span>IGST:</span>
+                      <span className="text-right font-semibold text-[#0F2544]">
+                        ₹{livePreview.computedIgstTotal}
+                      </span>
+                      <span className="font-semibold text-[#0F2544]">Computed Payable:</span>
+                      <span className="text-right font-semibold text-[#EA580C]">
+                        ₹{livePreview.computedInvoiceTotal}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Option Selector Buttons */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => setActiveResolutionMode('accept_computed_tax')}
+                    className={`flex items-center justify-center gap-1.5 rounded border px-3 py-2 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                      activeResolutionMode === 'accept_computed_tax'
+                        ? 'border-[#0F2544] bg-[#0F2544] text-white'
+                        : 'border-slate-300 bg-white text-[#0F2544] hover:bg-slate-50'
+                    }`}
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    A. Accept Computed Tax
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => {
+                      setActiveResolutionMode('correct_invoice_values');
+                      itemsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    }}
+                    className={`flex items-center justify-center gap-1.5 rounded border px-3 py-2 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                      activeResolutionMode === 'correct_invoice_values'
+                        ? 'border-[#0F2544] bg-[#0F2544] text-white'
+                        : 'border-slate-300 bg-white text-[#0F2544] hover:bg-slate-50'
+                    }`}
+                  >
+                    <PencilLine className="h-3.5 w-3.5" />
+                    B. Correct Invoice Values
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => setActiveResolutionMode('keep_on_hold')}
+                    className={`flex items-center justify-center gap-1.5 rounded border px-3 py-2 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                      activeResolutionMode === 'keep_on_hold'
+                        ? 'border-slate-800 bg-slate-800 text-white'
+                        : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <PauseCircle className="h-3.5 w-3.5" />
+                    C. Keep on Hold
+                  </button>
+                </div>
+
+                {/* Option A Form: Accept Computed Tax */}
+                {activeResolutionMode === 'accept_computed_tax' && (
+                  <div className="rounded border border-slate-200 bg-white p-3 space-y-2.5">
+                    <div className="text-xs font-semibold text-[#0F2544]">
+                      Option A — Accept Computed Tax (Mandatory Reviewer Reason)
+                    </div>
+                    <p className="text-xs text-slate-600">
+                      Original printed tax values remain preserved for audit. Approved computed GST values will be used for BUSY Purchase Excel export after verification.
+                    </p>
+                    <textarea
+                      rows={2}
+                      value={acceptReason}
+                      disabled={isBusy}
+                      onChange={(e) => setAcceptReason(e.target.value)}
+                      placeholder="Required: Explain why computed GST is accepted (e.g., Supplier printed wrong IGST ₹456 instead of 18% ₹756; payable ₹4,956 matches computed total)."
+                      className="w-full rounded border border-slate-300 px-2.5 py-1.5 text-xs focus:border-[#0F2544] focus:outline-none"
+                    />
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        disabled={isBusy || acceptReason.trim().length < 5}
+                        onClick={() => handleResolveTax('accept_computed_tax', false)}
+                        className="inline-flex items-center gap-1.5 rounded border border-[#0F2544] bg-white px-3 py-1.5 text-xs font-medium text-[#0F2544] hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                      >
+                        {savingAction === 'accept_computed_tax' && (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        )}
+                        Save Acceptance (Needs Review)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy || acceptReason.trim().length < 5}
+                        onClick={() => handleResolveTax('accept_computed_tax', true)}
+                        className="inline-flex items-center gap-1.5 rounded bg-[#EA580C] hover:bg-[#C2410C] px-3.5 py-1.5 text-xs font-medium text-white disabled:opacity-50 cursor-pointer"
+                      >
+                        {savingAction === 'accept_computed_tax' && (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        )}
+                        Accept Computed Tax &amp; Mark Verified
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Option B Form: Correct Invoice Values */}
+                {activeResolutionMode === 'correct_invoice_values' && (
+                  <div className="rounded border border-slate-200 bg-white p-3 space-y-2.5">
+                    <div className="text-xs font-semibold text-[#0F2544]">
+                      Option B — Correct Invoice / Line-Item Values &amp; Recalculate GST
+                    </div>
+                    <p className="text-xs text-slate-600">
+                      Edit invoice header or item taxable value / GST rate / tax treatment below. Deterministic GST recalculation and all validations re-run automatically while preserving original extracted values separately.
+                    </p>
+                    <input
+                      type="text"
+                      value={correctionReason}
+                      disabled={isBusy}
+                      onChange={(e) => setCorrectionReason(e.target.value)}
+                      placeholder="Optional audit note describing the correction (e.g., Corrected taxable value / GST rate per physical bill)"
+                      className="w-full rounded border border-slate-300 px-2.5 py-1.5 text-xs focus:border-[#0F2544] focus:outline-none"
+                    />
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleResolveTax('correct_invoice_values', false)}
+                        className="inline-flex items-center gap-1.5 rounded border border-[#0F2544] bg-white px-3 py-1.5 text-xs font-medium text-[#0F2544] hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                      >
+                        {savingAction === 'correct_invoice_values' && (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        )}
+                        Save Corrected Values
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleResolveTax('correct_invoice_values', true)}
+                        className="inline-flex items-center gap-1.5 rounded bg-[#EA580C] hover:bg-[#C2410C] px-3.5 py-1.5 text-xs font-medium text-white disabled:opacity-50 cursor-pointer"
+                      >
+                        {savingAction === 'correct_invoice_values' && (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        )}
+                        Save Corrected &amp; Verify
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Option C Form: Keep on Hold */}
+                {activeResolutionMode === 'keep_on_hold' && (
+                  <div className="rounded border border-slate-300 bg-white p-3 space-y-2.5">
+                    <div className="text-xs font-semibold text-slate-800">
+                      Option C — Keep on Hold (Block Verification &amp; Export)
+                    </div>
+                    <p className="text-xs text-slate-600">
+                      Preserves the tax discrepancy unresolved, marks the invoice as On Hold, and prevents verification and BUSY Excel export until a reviewer resolves it.
+                    </p>
+                    <input
+                      type="text"
+                      value={holdReason}
+                      disabled={isBusy}
+                      onChange={(e) => setHoldReason(e.target.value)}
+                      placeholder="Optional hold note (e.g., Awaiting revised credit/tax invoice from TRIVENI ENTERPRISES)"
+                      className="w-full rounded border border-slate-300 px-2.5 py-1.5 text-xs focus:border-slate-700 focus:outline-none"
+                    />
+                    <div className="flex items-center justify-end">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleResolveTax('keep_on_hold', false)}
+                        className="inline-flex items-center gap-1.5 rounded bg-slate-800 hover:bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white disabled:opacity-50 cursor-pointer"
+                      >
+                        {savingAction === 'keep_on_hold' && (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        )}
+                        Confirm Keep on Hold
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Auditable Resolution History */}
+                {draft.resolutionHistory && draft.resolutionHistory.length > 0 && (
+                  <div className="border-t border-amber-200 pt-2.5 space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-700">
+                      <History className="h-3.5 w-3.5" />
+                      Resolution Audit History ({draft.resolutionHistory.length})
+                    </div>
+                    <ul className="space-y-1">
+                      {draft.resolutionHistory.map((entry, i) => (
+                        <li
+                          key={`${entry.resolvedAt}-${i}`}
+                          className="rounded border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] text-slate-700"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-[#0F2544]">
+                              {entry.action === 'accept_computed_tax'
+                                ? 'Accept Computed Tax'
+                                : entry.action === 'correct_invoice_values'
+                                  ? 'Correct Invoice Values'
+                                  : 'Keep on Hold'}
+                            </span>
+                            <span className="font-mono text-slate-500">
+                              {entry.resolvedByName || entry.resolvedBy} ·{' '}
+                              {new Date(entry.resolvedAt).toLocaleString()}
+                            </span>
+                          </div>
+                          <div className="text-slate-600 mt-0.5">Reason: {entry.reason}</div>
+                          <div className="font-mono text-[10px] text-slate-500 mt-0.5 tabular-nums">
+                            Printed IGST ₹{entry.printedTotals.igst} / Total ₹{entry.printedTotals.invoiceTotal} → Approved IGST ₹{entry.approvedTotals.igst} / Total ₹{entry.approvedTotals.invoiceTotal}
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Invoice Header Fields */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -338,6 +730,44 @@ export function InvoiceEditorModal({
                 <>
                   <div>
                     <label className="block text-xs font-medium text-slate-600 mb-1">
+                      Place of Supply (for GSTR-1)
+                    </label>
+                    <input
+                      type="text"
+                      list="gst-pos-states-invoice"
+                      value={draft.placeOfSupply}
+                      onChange={(e) => setDraft({ ...draft, placeOfSupply: e.target.value })}
+                      placeholder="07-Delhi"
+                      className="w-full rounded border border-slate-300 px-2.5 py-1.5 text-sm"
+                    />
+                    <datalist id="gst-pos-states-invoice">
+                      {STATE_POS_OPTIONS.map((st) => (
+                        <option key={st} value={st} />
+                      ))}
+                    </datalist>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">
+                      GSTR-1 Supply Type (Registered B2B)
+                    </label>
+                    <select
+                      value={draft.gstr1SupplyType || 'Regular'}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          gstr1SupplyType: e.target.value as Gstr1SupplyType,
+                        })
+                      }
+                      className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
+                    >
+                      <option value="Regular">Regular B2B</option>
+                      <option value="SEZ with payment">SEZ supplies with payment</option>
+                      <option value="SEZ without payment">SEZ supplies without payment</option>
+                      <option value="Deemed Export">Deemed Export</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">
                       Ship-To Party Name
                     </label>
                     <input
@@ -366,7 +796,7 @@ export function InvoiceEditorModal({
             </div>
 
             {/* Line Items Table */}
-            <div>
+            <div ref={itemsSectionRef}>
               <div className="flex items-center justify-between mb-2">
                 <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-700">
                   Item / Service Lines ({draft.items.length})
@@ -529,13 +959,13 @@ export function InvoiceEditorModal({
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Printed Payable Total
+                  Original Printed Payable (Read-Only)
                 </label>
                 <input
                   type="text"
-                  value={draft.aiInvoiceTotal}
-                  onChange={(e) => setDraft({ ...draft, aiInvoiceTotal: e.target.value })}
-                  className="w-full rounded border border-slate-300 px-2.5 py-1.5 text-xs font-mono text-right"
+                  readOnly
+                  value={originalPrinted.aiInvoiceTotal}
+                  className="w-full rounded border border-slate-200 bg-slate-100 px-2.5 py-1.5 text-xs font-mono text-right text-slate-600 cursor-not-allowed"
                 />
               </div>
             </div>
@@ -583,26 +1013,29 @@ export function InvoiceEditorModal({
           <div className="flex items-center gap-2.5">
             <button
               type="button"
+              disabled={isBusy}
               onClick={onClose}
-              className="rounded border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              className="rounded border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="button"
-              disabled={saving}
+              disabled={isBusy}
               onClick={() => handleSave(false)}
-              className="rounded border border-[#0F2544] bg-white px-3.5 py-2 text-xs font-medium text-[#0F2544] hover:bg-slate-100 disabled:opacity-60 cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded border border-[#0F2544] bg-white px-3.5 py-2 text-xs font-medium text-[#0F2544] hover:bg-slate-100 disabled:opacity-60 cursor-pointer"
             >
-              {saving ? 'Saving...' : 'Save Draft'}
+              {savingAction === 'draft' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              {savingAction === 'draft' ? 'Saving Draft...' : 'Save Draft'}
             </button>
             <button
               type="button"
-              disabled={saving}
+              disabled={isBusy || livePreview.reviewStatus === 'On Hold'}
               onClick={() => handleSave(true)}
-              className="rounded bg-[#EA580C] hover:bg-[#C2410C] px-4 py-2 text-xs font-medium text-white disabled:opacity-60 cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded bg-[#EA580C] hover:bg-[#C2410C] px-4 py-2 text-xs font-medium text-white disabled:opacity-60 cursor-pointer"
             >
-              {saving ? 'Verifying...' : 'Save & Mark Verified'}
+              {savingAction === 'verify' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              {savingAction === 'verify' ? 'Verifying...' : 'Save & Mark Verified'}
             </button>
           </div>
         </div>

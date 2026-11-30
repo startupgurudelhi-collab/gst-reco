@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { PDFDocument } from 'pdf-lib';
 import type {
+  BatchChunkState,
   DocumentCategory,
   ExtractedInvoice,
   InvoiceDocType,
@@ -9,6 +10,7 @@ import type {
   TaxTreatment,
 } from '../shared/types.ts';
 import {
+  captureOriginalExtractedSnapshot,
   d,
   detectDuplicatesInList,
   normalizeDate,
@@ -19,8 +21,45 @@ import {
 export const PRIMARY_EXTRACTION_MODEL = 'gemini-4-hydrogen';
 export const MAX_EXTRACTION_ATTEMPTS = 3;
 export const INITIAL_PDF_CHUNK_SIZE = 5;
+export const LARGE_PDF_CHUNK_SIZE = 10;
+export const LARGE_PDF_PAGE_THRESHOLD = 25;
 
-function getGeminiClient(): GoogleGenAI {
+/**
+ * Validates actual PDF file bytes by checking for the `%PDF-` signature within the first 1024 bytes
+ * (per ISO 32000 PDF specification), rather than relying on filename extension or MIME type alone.
+ */
+export function isValidPdfBuffer(buf: Buffer | Uint8Array): boolean {
+  if (!buf || buf.length < 5) return false;
+  const headerWindow = Buffer.from(buf.subarray(0, Math.min(buf.length, 1024))).toString('latin1');
+  return headerWindow.includes('%PDF-');
+}
+
+export class ChunkExtractionPartialError extends Error {
+  pageCount: number;
+  chunks: BatchChunkState[];
+  completedInvoices: ExtractedInvoice[];
+  warnings: string[];
+
+  constructor(
+    message: string,
+    details: {
+      pageCount: number;
+      chunks: BatchChunkState[];
+      completedInvoices: ExtractedInvoice[];
+      warnings: string[];
+      cause?: unknown;
+    }
+  ) {
+    super(message, details.cause !== undefined ? { cause: details.cause } : undefined);
+    this.name = 'ChunkExtractionPartialError';
+    this.pageCount = details.pageCount;
+    this.chunks = details.chunks;
+    this.completedInvoices = details.completedInvoices;
+    this.warnings = details.warnings;
+  }
+}
+
+export function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
@@ -409,7 +448,7 @@ export async function inspectPdfPageCount(pdfBuffer: Buffer): Promise<number> {
   return doc.getPageCount();
 }
 
-async function createPdfPageSlice(
+export async function createPdfPageSlice(
   sourceDoc: PDFDocument,
   startIdxZeroBased: number,
   endIdxZeroBasedInclusive: number
@@ -719,6 +758,109 @@ export function mergeExtractedInvoicesAcrossPages(
   return collected;
 }
 
+export function mergeBatchInvoicesPreservingExisting(
+  existingBatchInvoices: ExtractedInvoice[],
+  newlyExtractedInvoices: ExtractedInvoice[]
+): ExtractedInvoice[] {
+  const result: ExtractedInvoice[] = existingBatchInvoices.map((inv) => ({ ...inv }));
+
+  for (const candidate of newlyExtractedInvoices) {
+    const matchingExisting = result.find((existing) => {
+      const sameNo = Boolean(
+        existing.normalizedInvoiceNo &&
+          candidate.normalizedInvoiceNo &&
+          existing.normalizedInvoiceNo === candidate.normalizedInvoiceNo &&
+          (!existing.supplierGstin ||
+            !candidate.supplierGstin ||
+            existing.supplierGstin === candidate.supplierGstin)
+      );
+      const overlappingSamePages =
+        existing.pageStart === candidate.pageStart && existing.pageEnd === candidate.pageEnd;
+      return sameNo || (existing.humanVerified && overlappingSamePages);
+    });
+
+    if (matchingExisting) {
+      // Never overwrite or duplicate an already-verified invoice
+      if (matchingExisting.humanVerified) {
+        continue;
+      }
+      // If the candidate extends an adjacent page of the same unverified invoice across a chunk boundary, merge cleanly
+      if (candidate.pageStart > matchingExisting.pageEnd && candidate.pageStart <= matchingExisting.pageEnd + 1) {
+        matchingExisting.pageEnd = Math.max(matchingExisting.pageEnd, candidate.pageEnd);
+        matchingExisting.items = [...matchingExisting.items, ...candidate.items].map((line, idx) => ({
+          ...line,
+          slNo: idx + 1,
+        }));
+        if (d(candidate.aiInvoiceTotal).gt(d(matchingExisting.aiInvoiceTotal))) {
+          matchingExisting.aiInvoiceTotal = candidate.aiInvoiceTotal;
+          matchingExisting.aiTaxableTotal = candidate.aiTaxableTotal;
+          matchingExisting.aiCgstTotal = candidate.aiCgstTotal;
+          matchingExisting.aiSgstTotal = candidate.aiSgstTotal;
+          matchingExisting.aiIgstTotal = candidate.aiIgstTotal;
+          matchingExisting.aiCessTotal = candidate.aiCessTotal;
+          matchingExisting.roundOff = candidate.roundOff;
+        }
+        continue;
+      }
+      // Otherwise skip duplicating an already extracted invoice from a prior completed chunk
+      continue;
+    }
+
+    // Check if candidate is an explicit continuation of an immediately preceding unverified invoice from an earlier chunk
+    const adjacentPrev = result.find(
+      (existing) =>
+        !existing.humanVerified &&
+        !candidate.invoiceNumber &&
+        candidate.pageStart === existing.pageEnd + 1
+    );
+    if (adjacentPrev) {
+      adjacentPrev.pageEnd = Math.max(adjacentPrev.pageEnd, candidate.pageEnd);
+      adjacentPrev.items = [...adjacentPrev.items, ...candidate.items].map((line, idx) => ({
+        ...line,
+        slNo: idx + 1,
+      }));
+      if (d(candidate.aiInvoiceTotal).gt(d(adjacentPrev.aiInvoiceTotal))) {
+        adjacentPrev.aiInvoiceTotal = candidate.aiInvoiceTotal;
+        adjacentPrev.aiTaxableTotal = candidate.aiTaxableTotal;
+        adjacentPrev.aiCgstTotal = candidate.aiCgstTotal;
+        adjacentPrev.aiSgstTotal = candidate.aiSgstTotal;
+        adjacentPrev.aiIgstTotal = candidate.aiIgstTotal;
+        adjacentPrev.aiCessTotal = candidate.aiCessTotal;
+        adjacentPrev.roundOff = candidate.roundOff;
+      }
+      continue;
+    }
+
+    result.push(candidate);
+  }
+
+  return result.sort((a, b) => a.pageStart - b.pageStart || a.pageEnd - b.pageEnd);
+}
+
+function summarizeChunkProgress(chunks: BatchChunkState[]) {
+  let completedChunks = 0;
+  let pendingChunks = 0;
+  let failedChunks = 0;
+  let completedPages = 0;
+  for (const c of chunks) {
+    if (c.status === 'completed') {
+      completedChunks++;
+      completedPages += c.pageEnd - c.pageStart + 1;
+    } else if (c.status === 'failed') {
+      failedChunks++;
+    } else {
+      pendingChunks++;
+    }
+  }
+  return {
+    totalChunks: chunks.length,
+    completedChunks,
+    pendingChunks,
+    failedChunks,
+    completedPages,
+  };
+}
+
 export async function processPdfBatchWithGemini(params: {
   pdfBuffer: Buffer;
   batchId: string;
@@ -729,18 +871,96 @@ export async function processPdfBatchWithGemini(params: {
   financialYear: string;
   returnPeriod: string;
   existingClientInvoices: ExtractedInvoice[];
+  // Optional existing invoices & chunk state for partial-failure retry without duplicating verified records
+  existingBatchInvoices?: ExtractedInvoice[];
+  initialChunks?: BatchChunkState[];
+  chunkSize?: number;
+  // Optional progress callback for live extraction loader
+  onProgress?: (progress: {
+    status: 'reading_pdf' | 'extracting' | 'validating';
+    stage: string;
+    completedPages: number;
+    totalPages: number;
+    currentPageRange?: string;
+    totalChunks?: number;
+    completedChunks?: number;
+    pendingChunks?: number;
+    failedChunks?: number;
+    chunks?: BatchChunkState[];
+  }) => void;
+  // Optional incremental persistence hook fired after each chunk completes or fails
+  onChunkStateChange?: (state: {
+    pageCount: number;
+    chunks: BatchChunkState[];
+    completedInvoicesSoFar: ExtractedInvoice[];
+    warnings: string[];
+  }) => Promise<void> | void;
   // Optional dependency overrides for unit testing
   customChunkExtractor?: ChunkExtractorFn;
   fallbackModelOverride?: string;
   sleepFn?: (ms: number) => Promise<void>;
   baseDelayMs?: number;
   maxJitterMs?: number;
-}): Promise<{ pageCount: number; invoices: ExtractedInvoice[]; warnings: string[] }> {
+}): Promise<{
+  pageCount: number;
+  invoices: ExtractedInvoice[];
+  warnings: string[];
+  chunks: BatchChunkState[];
+}> {
+  params.onProgress?.({
+    status: 'reading_pdf',
+    stage: 'Reading PDF pages...',
+    completedPages: 0,
+    totalPages: 0,
+  });
   const sourceDoc = await PDFDocument.load(params.pdfBuffer, { ignoreEncryption: true });
   const pageCount = sourceDoc.getPageCount();
   if (pageCount === 0) {
     throw new Error('Uploaded PDF has 0 pages.');
   }
+
+  const effectiveChunkSize =
+    params.chunkSize ??
+    (pageCount > LARGE_PDF_PAGE_THRESHOLD ? LARGE_PDF_CHUNK_SIZE : INITIAL_PDF_CHUNK_SIZE);
+
+  const nowInit = new Date().toISOString();
+  const chunks: BatchChunkState[] =
+    params.initialChunks && params.initialChunks.length > 0
+      ? params.initialChunks.map((c) => ({
+          ...c,
+          status: c.status === 'completed' ? 'completed' : 'pending',
+          ...(c.status === 'completed' ? {} : { errorMessage: undefined }),
+          updatedAt: nowInit,
+        }))
+      : (() => {
+          const list: BatchChunkState[] = [];
+          let chunkIndex = 0;
+          for (let startZero = 0; startZero < pageCount; startZero += effectiveChunkSize) {
+            const endZero = Math.min(pageCount - 1, startZero + effectiveChunkSize - 1);
+            list.push({
+              chunkIndex: chunkIndex++,
+              pageStart: startZero + 1,
+              pageEnd: endZero + 1,
+              status: 'pending',
+              extractedInvoiceCount: 0,
+              updatedAt: nowInit,
+            });
+          }
+          return list;
+        })();
+
+  const initCounts = summarizeChunkProgress(chunks);
+  params.onProgress?.({
+    status: 'extracting',
+    stage: `Prepared ${chunks.length} page chunk(s) across ${pageCount} page(s)...`,
+    completedPages: initCounts.completedPages,
+    totalPages: pageCount,
+    totalChunks: initCounts.totalChunks,
+    completedChunks: initCounts.completedChunks,
+    pendingChunks: initCounts.pendingChunks,
+    failedChunks: initCounts.failedChunks,
+    chunks: chunks.map((c) => ({ ...c })),
+  });
 
   const ai = params.customChunkExtractor ? null : getGeminiClient();
   const configuredFallbackModel = (
@@ -753,6 +973,49 @@ export async function processPdfBatchWithGemini(params: {
 
   const warnings: string[] = [];
   const positionedResults: RawPositionedInvoice[] = [];
+  const existingBatchInvoices = params.existingBatchInvoices || [];
+
+  const buildCurrentInvoices = (): ExtractedInvoice[] => {
+    const now = new Date().toISOString();
+    const mergedNew = mergeExtractedInvoicesAcrossPages(positionedResults, {
+      batchId: params.batchId,
+      clientId: params.clientId,
+      category: params.category,
+      financialYear: params.financialYear,
+      returnPeriod: params.returnPeriod,
+      now,
+    });
+
+    const validatedNew = mergedNew.map((inv) => {
+      const validated = recalculateAndValidateInvoice({ ...inv, humanVerified: false });
+      return {
+        ...validated,
+        originalExtractedSnapshot: captureOriginalExtractedSnapshot(validated),
+      };
+    });
+
+    const combinedBatch =
+      existingBatchInvoices.length > 0
+        ? mergeBatchInvoicesPreservingExisting(existingBatchInvoices, validatedNew).map((inv) =>
+            inv.humanVerified
+              ? inv
+              : {
+                  ...recalculateAndValidateInvoice({ ...inv, humanVerified: false }),
+                  originalExtractedSnapshot: captureOriginalExtractedSnapshot(inv),
+                }
+          )
+        : validatedNew;
+
+    const priorOtherBatchInvoices = params.existingClientInvoices.filter(
+      (i) => i.batchId !== params.batchId
+    );
+    const combinedForDupCheck = [...priorOtherBatchInvoices, ...combinedBatch];
+    const dupCheckedAll = detectDuplicatesInList(combinedForDupCheck);
+    const batchIds = new Set(combinedBatch.map((v) => v.id));
+    return dupCheckedAll
+      .filter((inv) => batchIds.has(inv.id))
+      .sort((a, b) => a.pageStart - b.pageStart || a.pageEnd - b.pageEnd);
+  };
 
   const invokeModelForRange = async (
     model: string,
@@ -805,11 +1068,15 @@ export async function processPdfBatchWithGemini(params: {
     });
   };
 
-  const extractRangeAdaptively = async (startZero: number, endZero: number): Promise<void> => {
+  const extractRangeAdaptively = async (
+    startZero: number,
+    endZero: number,
+    collector: RawPositionedInvoice[]
+  ): Promise<void> => {
     const sliceCount = endZero - startZero + 1;
     try {
       const items = await invokeModelForRange(PRIMARY_EXTRACTION_MODEL, startZero, endZero);
-      positionedResults.push(...items);
+      collector.push(...items);
       return;
     } catch (err) {
       const classification = classifyGeminiError(err);
@@ -819,13 +1086,13 @@ export async function processPdfBatchWithGemini(params: {
 
       // Reduce chunk size carefully while preserving page ordering and multi-page continuity
       if (sliceCount > 1) {
-        const nextChunkSize = sliceCount >= 4 ? 2 : 1;
+        const nextChunkSize = sliceCount > 5 ? 5 : sliceCount >= 4 ? 2 : 1;
         warnings.push(
           `Pages ${startZero + 1}–${endZero + 1} experienced temporary upstream load; reduced chunk size to ${nextChunkSize} page(s) to complete extraction.`
         );
         for (let subStart = startZero; subStart <= endZero; subStart += nextChunkSize) {
           const subEnd = Math.min(endZero, subStart + nextChunkSize - 1);
-          await extractRangeAdaptively(subStart, subEnd);
+          await extractRangeAdaptively(subStart, subEnd, collector);
         }
         return;
       }
@@ -834,7 +1101,7 @@ export async function processPdfBatchWithGemini(params: {
       if (fallbackModel) {
         try {
           const items = await invokeModelForRange(fallbackModel, startZero, endZero);
-          positionedResults.push(...items);
+          collector.push(...items);
           warnings.push(
             `Page ${startZero + 1} used configured alternative model "${fallbackModel}" after "${PRIMARY_EXTRACTION_MODEL}" returned temporary errors.`
           );
@@ -848,34 +1115,125 @@ export async function processPdfBatchWithGemini(params: {
     }
   };
 
-  for (let startZero = 0; startZero < pageCount; startZero += INITIAL_PDF_CHUNK_SIZE) {
-    const endZero = Math.min(pageCount - 1, startZero + INITIAL_PDF_CHUNK_SIZE - 1);
-    await extractRangeAdaptively(startZero, endZero);
+  // Process chunks sequentially so page ordering, multi-page invoices, and rate limits stay predictable
+  for (const chunk of chunks) {
+    if (chunk.status === 'completed') {
+      continue;
+    }
+
+    const pageRangeLabel = `${chunk.pageStart}–${chunk.pageEnd}`;
+    chunk.status = 'processing';
+    chunk.updatedAt = new Date().toISOString();
+    const beforeCounts = summarizeChunkProgress(chunks);
+    params.onProgress?.({
+      status: 'extracting',
+      stage: `Processing pages ${pageRangeLabel} of ${pageCount} (chunk ${chunk.chunkIndex + 1} of ${chunks.length})...`,
+      completedPages: beforeCounts.completedPages,
+      totalPages: pageCount,
+      currentPageRange: pageRangeLabel,
+      totalChunks: beforeCounts.totalChunks,
+      completedChunks: beforeCounts.completedChunks,
+      pendingChunks: beforeCounts.pendingChunks,
+      failedChunks: beforeCounts.failedChunks,
+      chunks: chunks.map((c) => ({ ...c })),
+    });
+
+    const chunkCollected: RawPositionedInvoice[] = [];
+    try {
+      await extractRangeAdaptively(chunk.pageStart - 1, chunk.pageEnd - 1, chunkCollected);
+      positionedResults.push(...chunkCollected);
+      chunk.status = 'completed';
+      chunk.extractedInvoiceCount = chunkCollected.length;
+      delete chunk.errorMessage;
+      chunk.updatedAt = new Date().toISOString();
+
+      const afterCounts = summarizeChunkProgress(chunks);
+      const invoicesSoFar = buildCurrentInvoices();
+      if (params.onChunkStateChange) {
+        await params.onChunkStateChange({
+          pageCount,
+          chunks: chunks.map((c) => ({ ...c })),
+          completedInvoicesSoFar: invoicesSoFar,
+          warnings: [...warnings],
+        });
+      }
+
+      params.onProgress?.({
+        status: 'extracting',
+        stage:
+          afterCounts.completedPages >= pageCount
+            ? `Processed all ${pageCount} pages. Validating GST calculations...`
+            : `Completed pages ${pageRangeLabel} (${afterCounts.completedPages} of ${pageCount} pages)...`,
+        completedPages: afterCounts.completedPages,
+        totalPages: pageCount,
+        currentPageRange: pageRangeLabel,
+        totalChunks: afterCounts.totalChunks,
+        completedChunks: afterCounts.completedChunks,
+        pendingChunks: afterCounts.pendingChunks,
+        failedChunks: afterCounts.failedChunks,
+        chunks: chunks.map((c) => ({ ...c })),
+      });
+    } catch (err) {
+      const friendlyMsg = formatFriendlyGeminiError(
+        err instanceof Error && err.cause ? err.cause : err
+      );
+      chunk.status = 'failed';
+      chunk.errorMessage = friendlyMsg;
+      chunk.updatedAt = new Date().toISOString();
+
+      const failCounts = summarizeChunkProgress(chunks);
+      const invoicesSoFar = buildCurrentInvoices();
+      if (params.onChunkStateChange) {
+        await params.onChunkStateChange({
+          pageCount,
+          chunks: chunks.map((c) => ({ ...c })),
+          completedInvoicesSoFar: invoicesSoFar,
+          warnings: [...warnings],
+        });
+      }
+
+      params.onProgress?.({
+        status: 'extracting',
+        stage: `Failed on pages ${pageRangeLabel} of ${pageCount}. ${failCounts.completedChunks} completed chunk(s) preserved for retry.`,
+        completedPages: failCounts.completedPages,
+        totalPages: pageCount,
+        currentPageRange: pageRangeLabel,
+        totalChunks: failCounts.totalChunks,
+        completedChunks: failCounts.completedChunks,
+        pendingChunks: failCounts.pendingChunks,
+        failedChunks: failCounts.failedChunks,
+        chunks: chunks.map((c) => ({ ...c })),
+      });
+
+      throw new ChunkExtractionPartialError(friendlyMsg, {
+        pageCount,
+        chunks: chunks.map((c) => ({ ...c })),
+        completedInvoices: invoicesSoFar,
+        warnings: [...warnings],
+        cause: err instanceof Error && err.cause ? err.cause : err,
+      });
+    }
   }
 
-  const now = new Date().toISOString();
-  const merged = mergeExtractedInvoicesAcrossPages(positionedResults, {
-    batchId: params.batchId,
-    clientId: params.clientId,
-    category: params.category,
-    financialYear: params.financialYear,
-    returnPeriod: params.returnPeriod,
-    now,
+  const doneCounts = summarizeChunkProgress(chunks);
+  params.onProgress?.({
+    status: 'validating',
+    stage: 'Validating invoice math, GSTINs, and duplicates...',
+    completedPages: pageCount,
+    totalPages: pageCount,
+    totalChunks: doneCounts.totalChunks,
+    completedChunks: doneCounts.completedChunks,
+    pendingChunks: doneCounts.pendingChunks,
+    failedChunks: doneCounts.failedChunks,
+    chunks: chunks.map((c) => ({ ...c })),
   });
 
-  // Deterministic math recalculation & validation + duplicate check excluding any prior records of this same batchId
-  const validated = merged.map((inv) =>
-    recalculateAndValidateInvoice({ ...inv, humanVerified: false })
-  );
-  const priorOtherBatchInvoices = params.existingClientInvoices.filter(
-    (i) => i.batchId !== params.batchId
-  );
-  const combinedForDupCheck = [...priorOtherBatchInvoices, ...validated];
-  const dupCheckedAll = detectDuplicatesInList(combinedForDupCheck);
-  const validatedIds = new Set(validated.map((v) => v.id));
-  const finalInvoices = dupCheckedAll
-    .filter((inv) => validatedIds.has(inv.id))
-    .map((inv) => ({ ...inv, humanVerified: false }));
+  const finalInvoices = buildCurrentInvoices();
 
-  return { pageCount, invoices: finalInvoices, warnings };
+  return {
+    pageCount,
+    invoices: finalInvoices,
+    warnings,
+    chunks: chunks.map((c) => ({ ...c })),
+  };
 }

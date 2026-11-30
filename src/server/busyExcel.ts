@@ -103,6 +103,16 @@ export async function generateBusyExcelBuffer(params: {
     throw new Error('No invoices available to export.');
   }
 
+  const onHoldInvoices = invoices.filter(
+    (inv) => inv.reviewStatus === 'On Hold' || inv.taxDiscrepancyResolution?.action === 'keep_on_hold'
+  );
+  if (onHoldInvoices.length > 0) {
+    const invNos = onHoldInvoices.map((i) => i.invoiceNumber || `Page ${i.pageStart}`).join(', ');
+    throw new Error(
+      `Export blocked: ${onHoldInvoices.length} invoice(s) are currently On Hold (${invNos}). Resolve or exclude held invoices before exporting.`
+    );
+  }
+
   const errorInvoices = invoices.filter((inv) => inv.reviewStatus === 'Error');
   if (errorInvoices.length > 0) {
     const invNos = errorInvoices.map((i) => i.invoiceNumber || `Page ${i.pageStart}`).join(', ');
