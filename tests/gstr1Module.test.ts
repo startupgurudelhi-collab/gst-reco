@@ -22,6 +22,7 @@ import {
   formatDateGstr1,
   normalizeUqcForGstr1,
   recalculateAndValidateNote,
+  resolveGstr1HsnQuantity,
   resolveGstr1PlaceOfSupply,
 } from '../src/shared/gstr1Rules.ts';
 import { recalculateAndValidateInvoice } from '../src/shared/gstValidator.ts';
@@ -619,8 +620,23 @@ async function runGstr1ModuleTests() {
     assert.equal(formatDateGstr1('2026-10-05'), '05-Oct-2026');
     assert.equal(resolveGstr1PlaceOfSupply('09')?.formatted, '09-Uttar Pradesh');
     assert.equal(resolveGstr1PlaceOfSupply('Delhi')?.formatted, '07-Delhi');
-    assert.equal(normalizeUqcForGstr1('NOS', '996712'), 'NA', 'SAC 99* must normalize UQC to NA');
+    assert.equal(normalizeUqcForGstr1('NOS', '996712'), 'NOS-NUMBERS', 'Valid NOS on SAC 99* must be preserved as NOS-NUMBERS');
+    assert.equal(normalizeUqcForGstr1('', '996712'), 'NOS-NUMBERS', 'Blank UQC must default to NOS-NUMBERS');
+    assert.equal(normalizeUqcForGstr1(null, '996712'), 'NOS-NUMBERS', 'Null UQC must default to NOS-NUMBERS');
+    assert.equal(normalizeUqcForGstr1(undefined, '848180'), 'NOS-NUMBERS', 'Undefined UQC must default to NOS-NUMBERS');
+    assert.equal(normalizeUqcForGstr1('N/A', '996712'), 'NOS-NUMBERS', 'Unavailable UQC must default to NOS-NUMBERS');
     assert.equal(normalizeUqcForGstr1('PCS', '850440'), 'PCS-PIECES');
+    assert.equal(normalizeUqcForGstr1('KGS', '720810'), 'KGS-KILOGRAMS');
+    assert.equal(normalizeUqcForGstr1('NA', '996712'), 'NA', 'Explicit valid NA must remain preserved');
+    assert.equal(resolveGstr1HsnQuantity(undefined).toNumber(), 1);
+    assert.equal(resolveGstr1HsnQuantity(null).toNumber(), 1);
+    assert.equal(resolveGstr1HsnQuantity('').toNumber(), 1);
+    assert.equal(resolveGstr1HsnQuantity('   ').toNumber(), 1);
+    assert.equal(resolveGstr1HsnQuantity('-').toNumber(), 1);
+    assert.equal(resolveGstr1HsnQuantity('0').toNumber(), 0, 'Recorded 0 quantity must remain 0');
+    assert.equal(resolveGstr1HsnQuantity(0).toNumber(), 0, 'Numeric 0 quantity must remain 0');
+    assert.equal(resolveGstr1HsnQuantity('0.00').toNumber(), 0, 'Zero decimal quantity must remain 0');
+    assert.equal(resolveGstr1HsnQuantity('2.5').toNumber(), 2.5);
 
     const unitClient: ClientRecord = {
       id: 'unit-client-1',
@@ -1563,11 +1579,13 @@ async function runGstr1ModuleTests() {
     assert.equal(valveHsn.qty, 14);
     assert.equal(valveHsn.taxable, 140000);
 
-    // 996712 (Agency Charges): 2,500 sales - 1,000 Credit Note = 1,500 taxable, UQC = NA
-    const agencyHsn = hsnRows.find((r) => r.hsn === '996712' && r.desc.toLowerCase() === 'agency charges');
-    assert.ok(agencyHsn, 'SAC 996712 Agency Charges must be present');
-    assert.equal(agencyHsn.uqc, 'NA');
-    assert.equal(agencyHsn.taxable, 1500);
+    // 996712 (all NOS @ 18% aggregated by HSN + UQC + Rate):
+    // ASR-101 (2500+2242+2242, qty 3) + ASR-102 (20000, qty 1) - CN-2026-01 (1000, qty 1) = 25,984 taxable, qty 3, UQC = NOS-NUMBERS
+    const sac996712Rows = hsnRows.filter((r) => r.hsn === '996712');
+    assert.equal(sac996712Rows.length, 1, 'All 996712 NOS @ 18% items must collapse into ONE HSN row');
+    assert.equal(sac996712Rows[0].uqc, 'NOS-NUMBERS');
+    assert.equal(sac996712Rows[0].qty, 3);
+    assert.equal(sac996712Rows[0].taxable, 25984);
 
     // 401693 (Spare Gasket): 5 + 3 = 8 pcs, 8,000 taxable
     const gasketHsn = hsnRows.find((r) => r.hsn === '401693');
@@ -2726,13 +2744,12 @@ async function runGstr1ModuleTests() {
     const b2bHsnRows = readHsnRowsFromWs(wsHsnB2b, 5);
     const b2cHsnRows = readHsnRowsFromWs(wsHsnB2c, 5);
 
-    // B2B HSN must contain SAC 996712 Agency Charges netted with CDNR Credit Note (2500 - 1000 = 1500)
-    const b2bAgency = b2bHsnRows.find(
-      (r) => r.hsn === '996712' && r.desc.toLowerCase() === 'agency charges'
-    );
-    assert.ok(b2bAgency, 'SAC 996712 Agency Charges must appear in hsn(b2b)');
-    assert.equal(b2bAgency.uqc, 'NA');
-    assert.equal(b2bAgency.taxable, 1500, 'CDNR Credit Note must subtract strictly from hsn(b2b)');
+    // B2B HSN must aggregate all 996712 NOS @ 18% items into ONE row netted with CDNR Credit Note (26984 - 1000 = 25984, qty 3)
+    const b2b996712Rows = b2bHsnRows.filter((r) => r.hsn === '996712');
+    assert.equal(b2b996712Rows.length, 1, 'All B2B/CDNR 996712 NOS @ 18% items must collapse into ONE hsn(b2b) row');
+    assert.equal(b2b996712Rows[0].uqc, 'NOS-NUMBERS');
+    assert.equal(b2b996712Rows[0].qty, 3);
+    assert.equal(b2b996712Rows[0].taxable, 25984, 'CDNR Credit Note must subtract strictly from hsn(b2b)');
     assert.ok(
       !b2bHsnRows.some((r) => r.hsn === '848180' || r.hsn === '401693'),
       'Unregistered B2CL/B2CS/CDNUR HSN items must NOT leak into hsn(b2b)'
@@ -3170,8 +3187,327 @@ async function runGstr1ModuleTests() {
     assert.equal(await readTemplateDiskHash(tplV22.storedFilePath), v22HashBefore);
     assert.equal(await readTemplateDiskHash(tplV23.storedFilePath), v23HashBefore);
 
+    // -------------------------------------------------------------------------
+    // PART G: Mandatory HSN Default Rules & Aggregation Key (V2.0 + V2.2)
+    // -------------------------------------------------------------------------
+    const hsnRulesClient: ClientRecord = {
+      id: 'client-hsn-defaults',
+      name: 'LEGOMARK HSN DEFAULTS CORP',
+      gstin: '07DRCPS8617F2ZH',
+      stateCode: '07',
+      defaultFinancialYear: '2026-27',
+      defaultReturnPeriod: '10/2026',
+      createdBy: admin.user.id,
+      createdAt: '2026-10-01T00:00:00.000Z',
+      updatedAt: '2026-10-01T00:00:00.000Z',
+    };
+
+    // Exact example from specification (B2B):
+    // 1) 996712 | Agency Charges | Missing UQC ('') | Missing Quantity ('') | 18%
+    // 2) 996712 | CFS Charges    | Missing UQC (null) | Missing Quantity (null) | 18%
+    // 3) 996712 | Yard Charges   | NOS              | 2                      | 18%
+    // -> Must collapse into EXACTLY ONE row: HSN 996712, UQC NOS-NUMBERS, Qty 4!
+    const hsnDefaultB2bInv: ExtractedInvoice = {
+      id: 'inv-hsn-def-b2b',
+      batchId: 'batch-hsn-def',
+      clientId: hsnRulesClient.id,
+      category: 'sales',
+      financialYear: '2026-27',
+      returnPeriod: '10/2026',
+      pageStart: 1,
+      pageEnd: 1,
+      docType: 'Invoice',
+      invoiceNumber: 'HSN-DEF-001',
+      normalizedInvoiceNo: 'HSNDEF001',
+      invoiceDate: '2026-10-10',
+      supplierName: hsnRulesClient.name,
+      supplierGstin: hsnRulesClient.gstin,
+      receiverName: 'KS EXPORT',
+      receiverGstin: '09AAQFK8058G1ZQ',
+      shipToName: 'KS EXPORT',
+      shipToGstin: '09AAQFK8058G1ZQ',
+      placeOfSupply: '09-Uttar Pradesh',
+      taxTreatment: 'inter',
+      reverseCharge: false,
+      additionalCharges: '0.00',
+      discountTotal: '0.00',
+      roundOff: '0.00',
+      aiTaxableTotal: '9000.00',
+      aiCgstTotal: '0.00',
+      aiSgstTotal: '0.00',
+      aiIgstTotal: '1620.00',
+      aiCessTotal: '0.00',
+      aiInvoiceTotal: '10620.00',
+      computedTaxableTotal: '9000.00',
+      computedCgstTotal: '0.00',
+      computedSgstTotal: '0.00',
+      computedIgstTotal: '1620.00',
+      computedCessTotal: '0.00',
+      computedInvoiceTotal: '10620.00',
+      items: [
+        {
+          id: 'hd-1',
+          slNo: 1,
+          description: 'Agency Charges',
+          hsnCode: '996712',
+          quantity: '',
+          units: '',
+          rate: '2000.00',
+          discount: '0.00',
+          taxableValue: '2000.00',
+          gstRate: '18',
+          cgstRate: '0',
+          cgstAmount: '0.00',
+          sgstRate: '0',
+          sgstAmount: '0.00',
+          igstRate: '18',
+          igstAmount: '360.00',
+          cessAmount: '0.00',
+          lineTotal: '2360.00',
+        },
+        {
+          id: 'hd-2',
+          slNo: 2,
+          description: 'CFS Charges',
+          hsnCode: '996712',
+          quantity: null as unknown as string,
+          units: null as unknown as string,
+          rate: '3000.00',
+          discount: '0.00',
+          taxableValue: '3000.00',
+          gstRate: '18',
+          cgstRate: '0',
+          cgstAmount: '0.00',
+          sgstRate: '0',
+          sgstAmount: '0.00',
+          igstRate: '18',
+          igstAmount: '540.00',
+          cessAmount: '0.00',
+          lineTotal: '3540.00',
+        },
+        {
+          id: 'hd-3',
+          slNo: 3,
+          description: 'Yard Charges',
+          hsnCode: '996712',
+          quantity: '2',
+          units: 'NOS',
+          rate: '2000.00',
+          discount: '0.00',
+          taxableValue: '4000.00',
+          gstRate: '18',
+          cgstRate: '0',
+          cgstAmount: '0.00',
+          sgstRate: '0',
+          sgstAmount: '0.00',
+          igstRate: '18',
+          igstAmount: '720.00',
+          cessAmount: '0.00',
+          lineTotal: '4720.00',
+        },
+      ],
+      validationIssues: [],
+      reviewStatus: 'Verified',
+      humanVerified: true,
+      createdAt: '2026-10-10T00:00:00.000Z',
+      updatedAt: '2026-10-10T00:00:00.000Z',
+    };
+
+    // Additional edge-case invoice (B2C) verifying:
+    // - Missing UQC only (quantity 3 preserved) -> NOS-NUMBERS, qty 3
+    // - Missing quantity only (UQC PCS preserved) -> PCS-PIECES, qty 1
+    // - Recorded zero quantity ('0') with UQC KGS -> KGS-KILOGRAMS, qty 0 (NOT defaulted to 1!)
+    // - Same HSN 848180 with different GST rate (5% vs 18%) and different UQC (PCS vs NOS) stay separate!
+    const hsnDefaultB2cInv: ExtractedInvoice = {
+      id: 'inv-hsn-def-b2c',
+      batchId: 'batch-hsn-def',
+      clientId: hsnRulesClient.id,
+      category: 'sales',
+      financialYear: '2026-27',
+      returnPeriod: '10/2026',
+      pageStart: 2,
+      pageEnd: 2,
+      docType: 'Invoice',
+      invoiceNumber: 'HSN-DEF-002',
+      normalizedInvoiceNo: 'HSNDEF002',
+      invoiceDate: '2026-10-11',
+      supplierName: hsnRulesClient.name,
+      supplierGstin: hsnRulesClient.gstin,
+      receiverName: 'RETAIL BUYER',
+      receiverGstin: '',
+      shipToName: 'RETAIL BUYER',
+      shipToGstin: '',
+      placeOfSupply: '07-Delhi',
+      taxTreatment: 'intra',
+      reverseCharge: false,
+      additionalCharges: '0.00',
+      discountTotal: '0.00',
+      roundOff: '0.00',
+      aiTaxableTotal: '10000.00',
+      aiCgstTotal: '640.00',
+      aiSgstTotal: '640.00',
+      aiIgstTotal: '0.00',
+      aiCessTotal: '0.00',
+      aiInvoiceTotal: '11280.00',
+      computedTaxableTotal: '10000.00',
+      computedCgstTotal: '640.00',
+      computedSgstTotal: '640.00',
+      computedIgstTotal: '0.00',
+      computedCessTotal: '0.00',
+      computedInvoiceTotal: '11280.00',
+      items: [
+        {
+          id: 'hdc-1',
+          slNo: 1,
+          description: 'Valve Set A',
+          hsnCode: '848180',
+          quantity: '3',
+          units: '', // Missing UQC only -> NOS-NUMBERS, qty 3
+          rate: '1000.00',
+          discount: '0.00',
+          taxableValue: '3000.00',
+          gstRate: '18',
+          cgstRate: '9',
+          cgstAmount: '270.00',
+          sgstRate: '9',
+          sgstAmount: '270.00',
+          igstRate: '0',
+          igstAmount: '0.00',
+          cessAmount: '0.00',
+          lineTotal: '3540.00',
+        },
+        {
+          id: 'hdc-2',
+          slNo: 2,
+          description: 'Valve Set B',
+          hsnCode: '848180',
+          quantity: '', // Missing qty only -> 1, UQC PCS-PIECES preserved (separate from NOS-NUMBERS!)
+          units: 'PCS',
+          rate: '2000.00',
+          discount: '0.00',
+          taxableValue: '2000.00',
+          gstRate: '18',
+          cgstRate: '9',
+          cgstAmount: '180.00',
+          sgstRate: '9',
+          sgstAmount: '180.00',
+          igstRate: '0',
+          igstAmount: '0.00',
+          cessAmount: '0.00',
+          lineTotal: '2360.00',
+        },
+        {
+          id: 'hdc-3',
+          slNo: 3,
+          description: 'Valve Low Rate',
+          hsnCode: '848180',
+          quantity: '2',
+          units: 'NOS', // Same HSN & UQC as hdc-1, but 5% rate -> MUST stay separate!
+          rate: '2000.00',
+          discount: '0.00',
+          taxableValue: '4000.00',
+          gstRate: '5',
+          cgstRate: '2.5',
+          cgstAmount: '100.00',
+          sgstRate: '2.5',
+          sgstAmount: '100.00',
+          igstRate: '0',
+          igstAmount: '0.00',
+          cessAmount: '0.00',
+          lineTotal: '4200.00',
+        },
+        {
+          id: 'hdc-4',
+          slNo: 4,
+          description: 'Zero Qty Adjustment',
+          hsnCode: '720810',
+          quantity: '0', // Recorded 0 quantity -> MUST remain 0 (never default to 1!)
+          units: 'KGS',
+          rate: '1000.00',
+          discount: '0.00',
+          taxableValue: '1000.00',
+          gstRate: '18',
+          cgstRate: '9',
+          cgstAmount: '90.00',
+          sgstRate: '9',
+          sgstAmount: '90.00',
+          igstRate: '0',
+          igstAmount: '0.00',
+          cessAmount: '0.00',
+          lineTotal: '1180.00',
+        },
+      ],
+      validationIssues: [],
+      reviewStatus: 'Verified',
+      humanVerified: true,
+      createdAt: '2026-10-11T00:00:00.000Z',
+      updatedAt: '2026-10-11T00:00:00.000Z',
+    };
+
+    const hsnDefPrepared = previewAndValidateGstr1({
+      client: hsnRulesClient,
+      salesInvoices: [hsnDefaultB2bInv, hsnDefaultB2cInv],
+      creditDebitNotes: [],
+      activeTemplate: null,
+    });
+
+    // Verify source records were NEVER mutated
+    assert.equal(hsnDefaultB2bInv.items[0].units, '');
+    assert.equal(hsnDefaultB2bInv.items[0].quantity, '');
+    assert.equal(hsnDefaultB2bInv.items[1].units, null);
+    assert.equal(hsnDefaultB2bInv.items[1].quantity, null);
+    assert.equal(hsnDefaultB2cInv.items[3].quantity, '0');
+
+    // Verify V2.0 Single-HSN (hsnCombinedRows)
+    const comb996712 = hsnDefPrepared.hsnCombinedRows.filter((r) => r.hsn === '996712');
+    assert.equal(comb996712.length, 1, 'V2.0: 3 records (2 defaulted + 1 NOS qty 2) must yield 1 row');
+    assert.equal(comb996712[0].uqc, 'NOS-NUMBERS');
+    assert.equal(comb996712[0].totalQuantity, 4);
+    assert.equal(comb996712[0].taxableValue, 9000);
+    assert.equal(comb996712[0].igst, 1620);
+    assert.equal(comb996712[0].totalValue, 10620);
+
+    // Verify different UQC (NOS vs PCS) and different GST rate (5% vs 18%) remain separate
+    const comb848180 = hsnDefPrepared.hsnCombinedRows.filter((r) => r.hsn === '848180');
+    assert.equal(comb848180.length, 3, '848180 with NOS@5%, NOS@18%, PCS@18% must stay 3 separate rows');
+    assert.equal(comb848180.find((r) => r.uqc === 'NOS-NUMBERS' && r.rate === 18)?.totalQuantity, 3);
+    assert.equal(comb848180.find((r) => r.uqc === 'PCS-PIECES' && r.rate === 18)?.totalQuantity, 1);
+    assert.equal(comb848180.find((r) => r.uqc === 'NOS-NUMBERS' && r.rate === 5)?.totalQuantity, 2);
+
+    // Verify recorded zero quantity remains 0
+    const combZero = hsnDefPrepared.hsnCombinedRows.find((r) => r.hsn === '720810')!;
+    assert.equal(combZero.uqc, 'KGS-KILOGRAMS');
+    assert.equal(combZero.totalQuantity, 0, 'Zero quantity must remain 0 in V2.0 HSN');
+
+    // Verify V2.2 Split-HSN (hsnB2bRows & hsnB2cRows) applies identical defaults & aggregation
+    assert.equal(hsnDefPrepared.hsnB2bRows.length, 1);
+    assert.equal(hsnDefPrepared.hsnB2bRows[0].hsn, '996712');
+    assert.equal(hsnDefPrepared.hsnB2bRows[0].uqc, 'NOS-NUMBERS');
+    assert.equal(hsnDefPrepared.hsnB2bRows[0].totalQuantity, 4);
+    assert.equal(hsnDefPrepared.hsnB2bRows[0].taxableValue, 9000);
+    assert.equal(hsnDefPrepared.hsnB2bRows[0].igst, 1620);
+
+    assert.equal(hsnDefPrepared.hsnB2cRows.length, 4);
+    assert.equal(
+      hsnDefPrepared.hsnB2cRows.find((r) => r.hsn === '848180' && r.uqc === 'NOS-NUMBERS' && r.rate === 18)?.totalQuantity,
+      3
+    );
+    assert.equal(
+      hsnDefPrepared.hsnB2cRows.find((r) => r.hsn === '848180' && r.uqc === 'PCS-PIECES' && r.rate === 18)?.totalQuantity,
+      1
+    );
+    assert.equal(
+      hsnDefPrepared.hsnB2cRows.find((r) => r.hsn === '848180' && r.uqc === 'NOS-NUMBERS' && r.rate === 5)?.totalQuantity,
+      2
+    );
+    assert.equal(
+      hsnDefPrepared.hsnB2cRows.find((r) => r.hsn === '720810')?.totalQuantity,
+      0,
+      'Zero quantity must remain 0 in V2.2 split HSN(B2C)'
+    );
+
     console.log(
-      '11. GSTR-1 Preparation module tests (classification, rate/HSN aggregation, Credit/Debit Notes, surgical OOXML 21-sheet preservation, Phase 1 dynamic discovery, Phase 2 compatibility/mapping/draft-lifecycle, Phase 3 dynamic converter/split-HSN/renamed-sheets/policy-guards/rollback/immutability, x14:dataValidations, isolation & live progress) PASSED!'
+      '11. GSTR-1 Preparation module tests (classification, rate/HSN aggregation & default UQC/qty rules, Credit/Debit Notes, surgical OOXML 21-sheet preservation, Phase 1 dynamic discovery, Phase 2 compatibility/mapping/draft-lifecycle, Phase 3 dynamic converter/split-HSN/renamed-sheets/policy-guards/rollback/immutability, x14:dataValidations, isolation & live progress) PASSED!'
     );
   } finally {
     if (httpServer) {

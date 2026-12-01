@@ -18,6 +18,7 @@ import {
   classifySalesInvoiceForGstr1,
   formatDateGstr1,
   normalizeUqcForGstr1,
+  resolveGstr1HsnQuantity,
 } from '../shared/gstr1Rules.ts';
 import type {
   ClientRecord,
@@ -279,12 +280,14 @@ function accumulateSingleItemIntoHsnMap(
   hsnClean: string,
   desc: string,
   uqc: string,
+  resolvedQty: Decimal,
   rateDec: Decimal,
   rateNum: number,
   item: InvoiceLineItem,
   sign: 1 | -1
 ): void {
-  const key = `${hsnClean}::${desc.toUpperCase()}::${uqc}::${rateDec.toFixed(2)}`;
+  // Mandatory HSN aggregation key: HSN/SAC + normalized UQC + GST Rate (defaults applied beforehand)
+  const key = `${hsnClean}::${uqc}::${rateDec.toFixed(2)}`;
   let bucket = targetMap.get(key);
   if (!bucket) {
     bucket = {
@@ -301,9 +304,11 @@ function accumulateSingleItemIntoHsnMap(
       cess: new Decimal(0),
     };
     targetMap.set(key, bucket);
+  } else if (!bucket.description && desc) {
+    bucket.description = desc;
   }
 
-  const qty = uqc === 'NA' ? new Decimal(0) : d(item.quantity).times(sign);
+  const qty = resolvedQty.times(sign);
   const taxable = d(item.taxableValue).times(sign);
   const igst = d(item.igstAmount).times(sign);
   const cgst = d(item.cgstAmount).times(sign);
@@ -322,7 +327,7 @@ function accumulateSingleItemIntoHsnMap(
 
 function finalizeHsnRows(targetMap: Map<string, HsnAccumulatorBucket>): HsnRow[] {
   return Array.from(targetMap.values())
-    .sort((a, b) => a.hsn.localeCompare(b.hsn) || a.rate - b.rate || a.description.localeCompare(b.description))
+    .sort((a, b) => a.hsn.localeCompare(b.hsn) || a.uqc.localeCompare(b.uqc) || a.rate - b.rate)
     .map((h) => ({
       hsn: h.hsn,
       description: h.description,
@@ -822,7 +827,9 @@ export function previewAndValidateGstr1(params: {
         continue;
       }
       const desc = (it.description || '').trim().slice(0, 30);
+      // Apply output-layer defaults BEFORE HSN aggregation key computation (never mutating source item)
       const uqc = normalizeUqcForGstr1(it.units, hsnClean);
+      const resolvedQty = resolveGstr1HsnQuantity(it.quantity);
       const rateDec = d(it.gstRate);
       const rateNum = toRateNum(rateDec.toString());
 
@@ -831,6 +838,7 @@ export function previewAndValidateGstr1(params: {
         hsnClean,
         desc,
         uqc,
+        resolvedQty,
         rateDec,
         rateNum,
         it,
@@ -841,6 +849,7 @@ export function previewAndValidateGstr1(params: {
         hsnClean,
         desc,
         uqc,
+        resolvedQty,
         rateDec,
         rateNum,
         it,

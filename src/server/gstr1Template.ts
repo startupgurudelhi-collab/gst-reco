@@ -419,7 +419,7 @@ export async function validateGstr1TemplateBuffer(
     const hasRateCol = hsnMeta.headers.some((h) => /^rate(?:\s*%)?$/i.test(normHeader(h)));
     if (!hasRateCol) {
       warnings.push(
-        `Worksheet "${hsnMeta.sheetName}" does not contain a "Rate" column; HSN rows will still be grouped by HSN, Description, UQC, and Rate, with values written to matching columns.`
+        `Worksheet "${hsnMeta.sheetName}" does not contain a "Rate" column; HSN rows will still be grouped by HSN, UQC, and Rate, with values written to matching columns.`
       );
     }
   }

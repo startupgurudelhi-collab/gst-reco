@@ -306,25 +306,58 @@ export function resolveGstr1PlaceOfSupply(
   return null;
 }
 
+const MISSING_HSN_VALUE_SENTINELS = /^(?:-|–|—|--|n\/a|null|undefined|none|unavailable)$/i;
+
 /**
- * Normalize unit string to official GSTN UQC code.
- * For SAC (services, HSN starting with '99'), GSTN mandates 'NA'.
+ * Normalize unit string to official GSTN UQC code for GSTR-1 HSN output preparation.
+ * - If UQC is null, blank, empty, or unavailable in the source record, automatically falls back to NOS ("NOS-NUMBERS").
+ * - Preserves valid UQC values (including for SAC 99* codes) without overwriting them.
  */
-export function normalizeUqcForGstr1(rawUnit: string | undefined | null, hsnCode: string): string {
-  const cleanHsn = (hsnCode || '').replace(/\D/g, '');
-  if (cleanHsn.startsWith('99')) {
-    return 'NA';
+export function normalizeUqcForGstr1(
+  rawUnit: string | undefined | null,
+  _hsnCode?: string
+): string {
+  const trimmed = (rawUnit ?? '').trim();
+  if (!trimmed || MISSING_HSN_VALUE_SENTINELS.test(trimmed)) {
+    return UQC_MAP.NOS;
   }
-  const upper = (rawUnit || '').trim().toUpperCase();
-  if (!upper) return 'OTH-OTHERS';
-  // Already in CODE-NAME format (e.g. NOS-NUMBERS)
+  const upper = trimmed.toUpperCase();
+  // Already in CODE-NAME format (e.g. NOS-NUMBERS, PCS-PIECES)
   if (/^[A-Z]{3}-[A-Z\s]+$/.test(upper)) {
     const prefix = upper.slice(0, 3);
     if (UQC_MAP[prefix]) return UQC_MAP[prefix];
     return upper;
   }
   if (UQC_MAP[upper]) return UQC_MAP[upper];
-  return 'OTH-OTHERS';
+  // Preserve valid non-empty explicit UQC values rather than silently overwriting them
+  return upper;
+}
+
+/**
+ * Resolve line-item quantity for GSTR-1 HSN output preparation without mutating source records.
+ * - If quantity is null, blank, empty, or unavailable, automatically defaults to 1.
+ * - Preserves recorded numeric values verbatim, including explicit zero (0 stays 0).
+ */
+export function resolveGstr1HsnQuantity(
+  rawQuantity: string | number | undefined | null
+): Decimal {
+  if (rawQuantity === undefined || rawQuantity === null) {
+    return new Decimal(1);
+  }
+  if (typeof rawQuantity === 'number') {
+    return Number.isFinite(rawQuantity) ? new Decimal(rawQuantity) : new Decimal(1);
+  }
+  const cleaned = String(rawQuantity).replace(/,/g, '').trim();
+  if (!cleaned || MISSING_HSN_VALUE_SENTINELS.test(cleaned) || /^na$/i.test(cleaned)) {
+    return new Decimal(1);
+  }
+  try {
+    const parsed = new Decimal(cleaned);
+    if (!parsed.isFinite()) return new Decimal(1);
+    return parsed;
+  } catch {
+    return new Decimal(1);
+  }
 }
 
 export type Gstr1InvoiceBucket = 'b2b' | 'b2cl' | 'b2cs' | 'cdnr' | 'cdnur' | 'unclassified';
