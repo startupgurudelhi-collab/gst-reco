@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
 import type {
   ClientRecord,
   CreditDebitNoteRecord,
@@ -191,6 +192,298 @@ async function buildInvalidGstr1TemplateBuffer(): Promise<Buffer> {
   const b2b = wb.addWorksheet('b2b,sez,de');
   b2b.getRow(4).values = ['GSTIN/UIN of Recipient', 'Invoice Number']; // Missing mandatory columns
   return Buffer.from(await wb.xlsx.writeBuffer());
+}
+
+const OFFICIAL_21_SHEET_NAMES = [
+  'Help Instructions',
+  'b2b,sez,de',
+  'b2cl',
+  'b2cs',
+  'cdnr',
+  'cdnur',
+  'exp',
+  'at',
+  'atadj',
+  'exemp',
+  'hsn',
+  'docs',
+  'eco',
+  'b2ba',
+  'b2cla',
+  'b2csa',
+  'cdnra',
+  'cdnura',
+  'expa',
+  'ata',
+  'Master',
+] as const;
+
+const X14_VALIDATION_SNIPPET =
+  '<extLst><ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">' +
+  '<x14:dataValidations count="1"><x14:dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="1">' +
+  '<x14:formula1><xm:f xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">Master!$A$2:$A$38</xm:f></x14:formula1>' +
+  '<xm:sqref xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">F5:F1000</xm:sqref>' +
+  '</x14:dataValidation></x14:dataValidations></ext></extLst>';
+
+/**
+ * Builds a high-fidelity 21-worksheet Official GSTN GSTR-1 V2.0 workbook binary containing:
+ * - All 21 official worksheets (single "hsn" sheet + hidden "Master" sheet)
+ * - Merged cells on Row 1, Row 3 summary formulas with stale cached sample values
+ * - Pre-populated GSTN sample rows on Rows 5-8 across ALL 7 supported sheets (including optional fields)
+ * - Cross-sheet <extLst>/<x14:dataValidations> blocks and xl/calcChain.xml
+ */
+async function buildOfficial21SheetGstr1TemplateBuffer(options?: {
+  receiverNameHeader?: string;
+}): Promise<Buffer> {
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'GSTN Official Template V2.0 (21-sheet)';
+  const receiverHeader = options?.receiverNameHeader || 'Receiver Name';
+
+  const styleHeaderRow = (ws: ExcelJS.Worksheet, headers: string[]) => {
+    ws.mergeCells('A1:D1');
+    const r4 = ws.getRow(4);
+    headers.forEach((h, idx) => {
+      const cell = r4.getCell(idx + 1);
+      cell.value = h;
+      cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FF1F4E78' },
+      };
+    });
+  };
+
+  for (const name of OFFICIAL_21_SHEET_NAMES) {
+    const ws = wb.addWorksheet(name, name === 'Master' ? { state: 'hidden' } : undefined);
+    ws.getCell('A1').value = `Official GSTN V2.0 — ${name}`;
+
+    if (name === 'b2b,sez,de') {
+      ws.getCell('E3').value = { formula: 'SUM(E5:E1000)', result: 999999 };
+      ws.getCell('L3').value = { formula: 'SUM(L5:L1000)', result: 888888 };
+      styleHeaderRow(ws, [
+        'GSTIN/UIN of Recipient',
+        receiverHeader,
+        'Invoice Number',
+        'Invoice date',
+        'Invoice Value',
+        'Place Of Supply',
+        'Reverse Charge',
+        'Applicable % of Tax Rate',
+        'Invoice Type',
+        'E-Commerce GSTIN',
+        'Rate',
+        'Taxable Value',
+        'Cess Amount',
+      ]);
+      for (let r = 5; r <= 8; r++) {
+        const row = ws.getRow(r);
+        row.values = [
+          `27SAMPLE000${r}Z5`,
+          `SAMPLE BUYER ${r}`,
+          `SAMPLE-B2B-${r}`,
+          '01-Apr-2025',
+          11800,
+          '27-Maharashtra',
+          'N',
+          65, // sample optional Applicable % that MUST be cleared when blank!
+          'Regular B2B',
+          '27ECOMM0000A1Z5', // sample optional E-Com GSTIN that MUST be cleared when blank!
+          18,
+          10000,
+          50,
+        ];
+        row.getCell(5).numFmt = '#,##0.00';
+        row.getCell(12).numFmt = '#,##0.00';
+      }
+    } else if (name === 'b2cl') {
+      ws.getCell('C3').value = { formula: 'SUM(C5:C1000)', result: 777777 };
+      styleHeaderRow(ws, [
+        'Invoice Number',
+        'Invoice date',
+        'Invoice Value',
+        'Place Of Supply',
+        'Applicable % of Tax Rate',
+        'Rate',
+        'Taxable Value',
+        'Cess Amount',
+        'E-Commerce GSTIN',
+      ]);
+      for (let r = 5; r <= 8; r++) {
+        ws.getRow(r).values = [
+          `SAMPLE-B2CL-${r}`,
+          '02-Apr-2025',
+          300000,
+          '27-Maharashtra',
+          65,
+          18,
+          254237.29,
+          0,
+          '27ECOMM0000A1Z5',
+        ];
+      }
+    } else if (name === 'b2cs') {
+      ws.getCell('E3').value = { formula: 'SUM(E5:E1000)', result: 666666 };
+      styleHeaderRow(ws, [
+        'Type',
+        'Place Of Supply',
+        'Applicable % of Tax Rate',
+        'Rate',
+        'Taxable Value',
+        'Cess Amount',
+        'E-Commerce GSTIN',
+      ]);
+      for (let r = 5; r <= 8; r++) {
+        ws.getRow(r).values = ['E', '27-Maharashtra', 65, 18, 50000, 0, '27ECOMM0000A1Z5'];
+      }
+    } else if (name === 'cdnr') {
+      ws.getCell('I3').value = { formula: 'SUM(I5:I1000)', result: 555555 };
+      styleHeaderRow(ws, [
+        'GSTIN/UIN of Recipient',
+        receiverHeader,
+        'Note Number',
+        'Note Date',
+        'Note Type',
+        'Place Of Supply',
+        'Reverse Charge',
+        'Note Supply Type',
+        'Note Value',
+        'Applicable % of Tax Rate',
+        'Rate',
+        'Taxable Value',
+        'Cess Amount',
+      ]);
+      for (let r = 5; r <= 8; r++) {
+        ws.getRow(r).values = [
+          `27SAMPLE000${r}Z5`,
+          `SAMPLE CDN BUYER ${r}`,
+          `SAMPLE-CN-${r}`,
+          '03-Apr-2025',
+          'C',
+          '27-Maharashtra',
+          'N',
+          'Regular B2B',
+          5900,
+          65,
+          18,
+          5000,
+          0,
+        ];
+      }
+    } else if (name === 'cdnur') {
+      ws.getCell('F3').value = { formula: 'SUM(F5:F1000)', result: 444444 };
+      styleHeaderRow(ws, [
+        'UR Type',
+        'Note Number',
+        'Note Date',
+        'Note Type',
+        'Place Of Supply',
+        'Note Value',
+        'Applicable % of Tax Rate',
+        'Rate',
+        'Taxable Value',
+        'Cess Amount',
+      ]);
+      for (let r = 5; r <= 8; r++) {
+        ws.getRow(r).values = [
+          'B2CL',
+          `SAMPLE-CDNUR-${r}`,
+          '04-Apr-2025',
+          'D',
+          '27-Maharashtra',
+          150000,
+          65,
+          18,
+          127118.64,
+          0,
+        ];
+      }
+    } else if (name === 'hsn') {
+      ws.getCell('E3').value = { formula: 'SUM(E5:E1000)', result: 333333 };
+      styleHeaderRow(ws, [
+        'HSN',
+        'Description',
+        'UQC',
+        'Total Quantity',
+        'Total Value',
+        'Rate',
+        'Taxable Value',
+        'Integrated Tax Amount',
+        'Central Tax Amount',
+        'State/UT Tax Amount',
+        'Cess Amount',
+      ]);
+      for (let r = 5; r <= 8; r++) {
+        ws.getRow(r).values = [
+          '999999',
+          `SAMPLE HSN ${r}`,
+          'NOS-NUMBERS',
+          10,
+          11800,
+          18,
+          10000,
+          1800,
+          0,
+          0,
+          0,
+        ];
+      }
+    } else if (name === 'docs') {
+      ws.getCell('D3').value = { formula: 'SUM(D5:D1000)', result: 222222 };
+      styleHeaderRow(ws, [
+        'Nature of Document',
+        'Sr. No. From',
+        'Sr. No. To',
+        'Total Number',
+        'Cancelled',
+      ]);
+      for (let r = 5; r <= 7; r++) {
+        ws.getRow(r).values = ['Invoices for outward supply', `SAMP-00${r}`, `SAMP-01${r}`, 10, 1];
+      }
+    } else if (name === 'Master') {
+      ws.getRow(1).values = ['States', 'Invoice Types'];
+      ws.getRow(2).values = ['07-Delhi', 'Regular B2B'];
+      ws.getRow(3).values = ['09-Uttar Pradesh', 'SEZ supplies with payment'];
+    } else {
+      ws.getCell('B3').value = { formula: 'SUM(B5:B100)', result: 0 };
+      ws.getRow(4).values = [`Untouched ${name} Col1`, `Untouched ${name} Col2`];
+      ws.getRow(5).values = [`KEEP-UNTOUCHED-${name}`, 42];
+    }
+  }
+
+  const baseBuf = Buffer.from(await wb.xlsx.writeBuffer());
+  // Inject realistic OOXML <extLst>/<x14:dataValidations> + xl/calcChain.xml directly into ZIP
+  const zip = await JSZip.loadAsync(baseBuf);
+  const { inspectXlsxOoxmlStructure } = await import('../src/server/gstr1OoxmlPatcher.ts');
+  const info = await inspectXlsxOoxmlStructure(baseBuf);
+
+  for (const sheetName of ['b2b,sez,de', 'cdnr', 'hsn', 'docs']) {
+    const targetPath = info.sheetPathsByName.get(sheetName)!;
+    const xml = await zip.file(targetPath)!.async('string');
+    const injected = xml.replace('</worksheet>', `${X14_VALIDATION_SNIPPET}</worksheet>`);
+    zip.file(targetPath, injected);
+  }
+
+  // Add a realistic xl/calcChain.xml and register it in [Content_Types].xml & workbook.xml.rels
+  zip.file('xl/calcChain.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><c r="E3" i="2"/></calcChain>');
+  const ctXml = await zip.file('[Content_Types].xml')!.async('string');
+  zip.file(
+    '[Content_Types].xml',
+    ctXml.replace(
+      '</Types>',
+      '<Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/></Types>'
+    )
+  );
+  const relsXml = await zip.file('xl/_rels/workbook.xml.rels')!.async('string');
+  zip.file(
+    'xl/_rels/workbook.xml.rels',
+    relsXml.replace(
+      '</Relationships>',
+      '<Relationship Id="rIdCalcChainTest" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"/></Relationships>'
+    )
+  );
+
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }
 
 function makeSalesInvoice(
@@ -1358,8 +1651,353 @@ async function runGstr1ModuleTests() {
     });
     assert.equal(reactRes.status, 200);
 
+    // -------------------------------------------------------------------------
+    // PART C: Surgical OOXML Patcher, 21-Sheet Official Workbook, Sample-Row
+    // Clearing, Zero-Row Clearing, Blank Optional Fields, x14:dataValidations,
+    // Merged Cells, Formulas, Receiver's Name Variants & Note Reconciliation
+    // -------------------------------------------------------------------------
+    const {
+      inspectXlsxOoxmlStructure,
+    } = await import('../src/server/gstr1OoxmlPatcher.ts');
+    const {
+      populateGstr1TemplateWorkbook,
+      generateAndSaveGstr1Excel,
+    } = await import('../src/server/gstr1Converter.ts');
+
+    // C1. Reject forged non-ZIP .xlsx upload & ZIP missing xl/workbook.xml
+    const fakeXlsxForm = new FormData();
+    fakeXlsxForm.append(
+      'file',
+      new Blob([new TextEncoder().encode('THIS IS NOT A ZIP OR XLSX FILE')], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      'forged_template.xlsx'
+    );
+    const fakeXlsxRes = await fetch(`${baseUrl}/api/admin/gstr1/templates/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}` },
+      body: fakeXlsxForm,
+    });
+    assert.equal(fakeXlsxRes.status, 400);
+    const fakeXlsxJson = (await fakeXlsxRes.json()) as { error: string };
+    assert.match(fakeXlsxJson.error, /ZIP\/OOXML signature/i);
+
+    const zipWithoutWorkbook = new JSZip();
+    zipWithoutWorkbook.file('hello.txt', 'not an excel workbook');
+    const badZipBuf = await zipWithoutWorkbook.generateAsync({ type: 'nodebuffer' });
+    const badZipValidation = await validateGstr1TemplateBuffer(badZipBuf, 'no_workbook.xlsx');
+    assert.equal(badZipValidation.valid, false);
+    assert.ok(
+      badZipValidation.errors.some((e) => /xl\/workbook\.xml/i.test(e)),
+      'ZIP without xl/workbook.xml must fail template validation clearly'
+    );
+
+    // C2. Credit/Debit Note fallback supply type MUST be 'Regular B2B' (never 'Regular')
+    const fallbackNoteAsInvoice = makeSalesInvoice(unitClient, {
+      docType: 'Credit Note',
+      invoiceNumber: 'FALLBACK-CN-1',
+      receiverGstin: '09AAQFK8058G1ZQ',
+      placeOfSupply: '09',
+      taxTreatment: 'inter',
+      gstr1SupplyType: undefined,
+      items: [
+        {
+          id: 'fb-cn-1', slNo: 1, description: 'Refund', hsnCode: '996712',
+          quantity: '1', units: 'NOS', rate: '1000', discount: '0',
+          taxableValue: '1000', gstRate: '18', cgstRate: '0', cgstAmount: '0',
+          sgstRate: '0', sgstAmount: '0', igstRate: '18', igstAmount: '180',
+          cessAmount: '0', lineTotal: '1180',
+        },
+      ],
+    });
+    const fbClass = classifySalesInvoiceForGstr1(
+      fallbackNoteAsInvoice,
+      unitClient.stateCode,
+      DEFAULT_GSTR1_RULES
+    );
+    assert.equal(fbClass.bucket, 'cdnr');
+    assert.equal(fbClass.invoiceType, 'Regular B2B');
+
+    // C3. Credit/Debit Note rate-wise taxable & total reconciliation blocks export on mismatch
+    const tamperedNote = makeCreditDebitNote(unitClient, {
+      noteNumber: 'CN-MISMATCH-1',
+      items: [
+        {
+          id: 'tm-1', slNo: 1, description: 'Freight Credit', hsnCode: '996712',
+          quantity: '1', units: 'NOS', rate: '1000', discount: '0',
+          taxableValue: '1000', gstRate: '18', cgstRate: '0', cgstAmount: '0',
+          sgstRate: '0', sgstAmount: '0', igstRate: '18', igstAmount: '180',
+          cessAmount: '0', lineTotal: '1180',
+        },
+      ],
+    });
+    // Force a mismatch between computedNoteTotal/computedTaxableTotal and item rate buckets
+    const mismatchedNote: CreditDebitNoteRecord = {
+      ...tamperedNote,
+      computedTaxableTotal: '1500.00',
+      computedNoteTotal: '1770.00',
+    };
+    const noteMismatchPreview = previewAndValidateGstr1({
+      client: unitClient,
+      salesInvoices: [],
+      creditDebitNotes: [mismatchedNote],
+      activeTemplate: tplV20,
+    });
+    assert.equal(noteMismatchPreview.summary.canExport, false);
+    assert.ok(
+      noteMismatchPreview.summary.blockingErrors.some((e) => e.code === 'NOTE_TAXABLE_TOTAL_MISMATCH'),
+      'Credit/Debit Note taxable total mismatch must block GSTR-1 export'
+    );
+    assert.ok(
+      noteMismatchPreview.summary.blockingErrors.some((e) => e.code === 'NOTE_TOTAL_MISMATCH'),
+      'Credit/Debit Note gross total mismatch must block GSTR-1 export'
+    );
+
+    // C4. Build 21-sheet official template with sample rows, merged cells, formulas,
+    //     x14:dataValidations, hidden Master sheet, and "Receiver's Name" header variant
+    const official21Buf = await buildOfficial21SheetGstr1TemplateBuffer({
+      receiverNameHeader: "Receiver's Name",
+    });
+    const official21Val = await validateGstr1TemplateBuffer(
+      official21Buf,
+      'GSTR1_Excel_Workbook_Template_V2.0.xlsx'
+    );
+    assert.equal(
+      official21Val.valid,
+      true,
+      `21-sheet official template must validate cleanly: ${official21Val.errors.join('; ')}`
+    );
+    assert.equal(official21Val.allSheetNames.length, 21);
+    assert.equal(official21Val.validatedSheets.length, 7);
+    assert.equal(
+      official21Val.validatedSheets.find((s) => s.logicalKey === 'hsn')?.sheetName,
+      'hsn',
+      'Single "hsn" worksheet must be mapped'
+    );
+
+    // Upload the 21-sheet template via admin route & verify original binary is never mutated
+    const official21Form = new FormData();
+    official21Form.append(
+      'file',
+      new Blob([new Uint8Array(official21Buf)], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      'GSTR1_Excel_Workbook_Template_V2.0.xlsx'
+    );
+    official21Form.append('version', 'V2.0-Official21');
+    official21Form.append('activate', 'true');
+    const offUploadRes = await fetch(`${baseUrl}/api/admin/gstr1/templates/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}` },
+      body: official21Form,
+    });
+    assert.equal(offUploadRes.status, 201);
+    const { template: tplOfficial21 } = (await offUploadRes.json()) as {
+      template: Gstr1TemplateRecord;
+    };
+
+    // Export with ONLY ONE B2B invoice (so b2cl, b2cs, cdnr, cdnur have ZERO rows!)
+    const singleB2bPrepared = previewAndValidateGstr1({
+      client: client1,
+      salesInvoices: [invB2bSameRate],
+      creditDebitNotes: [],
+      activeTemplate: tplOfficial21,
+    });
+    assert.equal(singleB2bPrepared.summary.canExport, true);
+    assert.equal(singleB2bPrepared.summary.sheetRowCounts.b2b, 1);
+    assert.equal(singleB2bPrepared.summary.sheetRowCounts.b2cl, 0);
+    assert.equal(singleB2bPrepared.summary.sheetRowCounts.b2cs, 0);
+    assert.equal(singleB2bPrepared.summary.sheetRowCounts.cdnr, 0);
+    assert.equal(singleB2bPrepared.summary.sheetRowCounts.cdnur, 0);
+
+    const patched21Buf = await populateGstr1TemplateWorkbook({
+      templateBuffer: official21Buf,
+      template: tplOfficial21,
+      prepared: singleB2bPrepared,
+    });
+
+    // Reopen generated workbook in ExcelJS to prove zero corruption
+    const wb21Out = new ExcelJS.Workbook();
+    await wb21Out.xlsx.load(patched21Buf as unknown as ArrayBuffer);
+    assert.deepEqual(
+      wb21Out.worksheets.map((w) => w.name),
+      [...OFFICIAL_21_SHEET_NAMES],
+      'All 21 worksheets must remain in exact official order'
+    );
+
+    // Check b2b,sez,de: Row 5 has real data (including "Receiver's Name" mapped!), optional cols blank, Rows 6-8 cleared!
+    const b2b21 = wb21Out.getWorksheet('b2b,sez,de')!;
+    assert.equal(b2b21.getRow(5).getCell(1).value, '09AAQFK8058G1ZQ');
+    assert.equal(
+      b2b21.getRow(5).getCell(2).value,
+      'KS EXPORT',
+      '"Receiver\'s Name" header variant must populate receiver name accurately'
+    );
+    assert.equal(b2b21.getRow(5).getCell(3).value, 'ASR-101');
+    assert.equal(
+      b2b21.getRow(5).getCell(8).value,
+      null,
+      'Blank optional Applicable % must NOT retain sample value 65'
+    );
+    assert.equal(
+      b2b21.getRow(5).getCell(10).value,
+      null,
+      'Blank optional E-Commerce GSTIN must NOT retain sample GSTIN'
+    );
+    for (let r = 6; r <= 9; r++) {
+      assert.equal(
+        b2b21.getRow(r).getCell(1).value,
+        null,
+        `Sample row ${r} on b2b,sez,de must be completely cleared`
+      );
+      assert.equal(
+        b2b21.getRow(r).getCell(3).value,
+        null,
+        `Sample invoice number on row ${r} must be cleared`
+      );
+    }
+
+    // Check ZERO-ROW sheets (b2cl, b2cs, cdnr, cdnur): ALL sample rows 5-8 MUST be cleared!
+    for (const emptySheetName of ['b2cl', 'b2cs', 'cdnr', 'cdnur']) {
+      const wsEmpty = wb21Out.getWorksheet(emptySheetName)!;
+      assert.equal(wsEmpty.getCell('A1').value, `Official GSTN V2.0 — ${emptySheetName}`);
+      for (let r = 5; r <= 8; r++) {
+        for (let c = 1; c <= 10; c++) {
+          assert.equal(
+            wsEmpty.getRow(r).getCell(c).value,
+            null,
+            `Zero-row sheet "${emptySheetName}" row ${r} col ${c} must have ZERO leftover sample data`
+          );
+        }
+      }
+    }
+
+    // Check OOXML-level preservation directly inside the ZIP archive
+    const origZip = await JSZip.loadAsync(official21Buf);
+    const outZip = await JSZip.loadAsync(patched21Buf);
+    const origInfo = await inspectXlsxOoxmlStructure(official21Buf);
+
+    // 1. x14:dataValidations & extLst MUST survive byte-for-byte on patched sheets
+    for (const sheetWithX14 of ['b2b,sez,de', 'cdnr', 'hsn', 'docs']) {
+      const p = origInfo.sheetPathsByName.get(sheetWithX14)!;
+      const outXml = await outZip.file(p)!.async('string');
+      assert.ok(
+        outXml.includes(X14_VALIDATION_SNIPPET),
+        `<extLst>/<x14:dataValidations> must survive byte-for-byte on "${sheetWithX14}"`
+      );
+      assert.ok(
+        outXml.includes('<mergeCells') && outXml.includes('ref="A1:D1"'),
+        `<mergeCells> must survive intact on "${sheetWithX14}"`
+      );
+    }
+
+    // 2. Row 3 formulas survive intact, stale cached <v>999999</v> cleared, fullCalcOnLoad="1" set, calcChain removed
+    const b2bOutXml = await outZip.file(origInfo.sheetPathsByName.get('b2b,sez,de')!)!.async('string');
+    assert.ok(b2bOutXml.includes('SUM(E5:E1000)'), 'Row 3 SUM formula must survive');
+    assert.ok(!b2bOutXml.includes('999999'), 'Stale cached formula sample value must be cleared');
+    const outWorkbookXml = await outZip.file('xl/workbook.xml')!.async('string');
+    assert.ok(
+      outWorkbookXml.includes('fullCalcOnLoad="1"'),
+      'xl/workbook.xml must set fullCalcOnLoad="1"'
+    );
+    assert.equal(outZip.file('xl/calcChain.xml'), null, 'Stale xl/calcChain.xml must be removed');
+    assert.ok(
+      outWorkbookXml.includes('name="Master"') && outWorkbookXml.includes('state="hidden"'),
+      'Hidden Master sheet definition must remain intact in xl/workbook.xml'
+    );
+
+    // 3. xl/styles.xml and ALL 14 untouched sheets must be byte-for-byte identical to uploaded template!
+    const origStyles = await origZip.file('xl/styles.xml')!.async('nodebuffer');
+    const outStyles = await outZip.file('xl/styles.xml')!.async('nodebuffer');
+    assert.ok(origStyles.equals(outStyles), 'xl/styles.xml must remain byte-for-byte untouched');
+
+    const supportedSet = new Set(['b2b,sez,de', 'b2cl', 'b2cs', 'cdnr', 'cdnur', 'hsn', 'docs']);
+    let untouchedVerified = 0;
+    for (const sheetName of OFFICIAL_21_SHEET_NAMES) {
+      if (supportedSet.has(sheetName)) continue;
+      const p = origInfo.sheetPathsByName.get(sheetName)!;
+      const origBytes = await origZip.file(p)!.async('nodebuffer');
+      const outBytes = await outZip.file(p)!.async('nodebuffer');
+      assert.ok(
+        origBytes.equals(outBytes),
+        `Untouched official sheet "${sheetName}" must remain byte-for-byte identical`
+      );
+      untouchedVerified++;
+    }
+    assert.equal(untouchedVerified, 14, 'All 14 unsupported/master/help sheets must be verified byte-for-byte');
+
+    // 4. Verify stored original template on disk was never modified
+    const dlTplRes = await fetch(
+      `${baseUrl}/api/admin/gstr1/templates/${tplOfficial21.id}/download`,
+      { headers: { Authorization: `Bearer ${admin.token}` } }
+    );
+    assert.equal(dlTplRes.status, 200);
+    const storedTplBytes = Buffer.from(await dlTplRes.arrayBuffer());
+    assert.ok(
+      storedTplBytes.equals(official21Buf),
+      'Original uploaded template file on disk must never be modified'
+    );
+
+    // C5. Missing active template binary on disk surfaces clear actionable error
+    const missingFileTpl: Gstr1TemplateRecord = {
+      ...tplOfficial21,
+      storedFilePath: 'nonexistent-missing-template.xlsx',
+    };
+    await assert.rejects(
+      () =>
+        generateAndSaveGstr1Excel({
+          client: client1,
+          financialYear: '2026-27',
+          returnPeriod: '10/2026',
+          salesInvoices: [invB2bSameRate],
+          creditDebitNotes: [],
+          activeTemplate: missingFileTpl,
+        }),
+      /is missing from server storage/i,
+      'Missing active template binary on disk must produce a clear actionable error'
+    );
+
+    // C6. Optional real official GSTN V2.0 workbook check if fixture exists on disk
+    const realFixturePath = path.resolve(
+      process.cwd(),
+      'tests/fixtures/GSTR1_Excel_Workbook_Template_V2.0.xlsx'
+    );
+    let hasRealFixture = false;
+    try {
+      await fs.access(realFixturePath);
+      hasRealFixture = true;
+    } catch {
+      hasRealFixture = false;
+    }
+    if (hasRealFixture) {
+      const realBuf = await fs.readFile(realFixturePath);
+      const realVal = await validateGstr1TemplateBuffer(
+        realBuf,
+        'GSTR1_Excel_Workbook_Template_V2.0.xlsx'
+      );
+      assert.equal(
+        realVal.valid,
+        true,
+        `Real official GSTN fixture failed validation: ${realVal.errors.join('; ')}`
+      );
+      assert.equal(realVal.allSheetNames.length, 21);
+      const realTplRecord: Gstr1TemplateRecord = {
+        ...tplOfficial21,
+        filename: 'GSTR1_Excel_Workbook_Template_V2.0.xlsx',
+        validatedSheets: realVal.validatedSheets,
+      };
+      const realOut = await populateGstr1TemplateWorkbook({
+        templateBuffer: realBuf,
+        template: realTplRecord,
+        prepared: singleB2bPrepared,
+      });
+      const realOutWb = new ExcelJS.Workbook();
+      await realOutWb.xlsx.load(realOut as unknown as ArrayBuffer);
+      assert.equal(realOutWb.worksheets.length, 21);
+    }
+
     console.log(
-      '11. GSTR-1 Preparation module tests (classification, rate/HSN aggregation, Credit/Debit Notes, template preservation, isolation & live progress) PASSED!'
+      '11. GSTR-1 Preparation module tests (classification, rate/HSN aggregation, Credit/Debit Notes, surgical OOXML 21-sheet preservation, sample clearing, x14:dataValidations, isolation & live progress) PASSED!'
     );
   } finally {
     if (httpServer) {

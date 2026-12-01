@@ -26,6 +26,7 @@ import {
   previewAndValidateGstr1,
 } from './src/server/gstr1Converter.ts';
 import {
+  hasXlsxZipSignature,
   saveGstr1TemplateFile,
   validateGstr1TemplateBuffer,
 } from './src/server/gstr1Template.ts';
@@ -2378,6 +2379,13 @@ app.post(
       }
       if (!file.originalname.toLowerCase().endsWith('.xlsx')) {
         res.status(400).json({ error: 'Only official .xlsx Excel workbook templates are accepted.' });
+        return;
+      }
+      if (!hasXlsxZipSignature(file.buffer)) {
+        res.status(400).json({
+          error:
+            'Invalid file type: uploaded file is not a valid .xlsx Excel workbook (missing ZIP/OOXML signature).',
+        });
         return;
       }
 

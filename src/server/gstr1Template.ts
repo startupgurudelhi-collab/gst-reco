@@ -2,7 +2,13 @@ import ExcelJS from 'exceljs';
 import fs from 'fs/promises';
 import path from 'path';
 import type { Gstr1TemplateSheetMeta } from '../shared/types.ts';
+import {
+  hasXlsxZipSignature,
+  inspectXlsxOoxmlStructure,
+} from './gstr1OoxmlPatcher.ts';
 import { resolveSafeStoragePath, TEMPLATES_DIR } from './storage.ts';
+
+export { hasXlsxZipSignature };
 
 export type Gstr1LogicalSheetKey = 'b2b' | 'b2cl' | 'b2cs' | 'cdnr' | 'cdnur' | 'hsn' | 'docs';
 
@@ -105,7 +111,7 @@ export const GSTR1_REQUIRED_SHEETS: SheetRequirement[] = [
   {
     logicalKey: 'hsn',
     displayLabel: 'hsn',
-    sheetNameMatchers: [/^hsn$/i, /^hsn\s*\(\s*b2b\s*\)$/i],
+    sheetNameMatchers: [/^hsn$/i],
     requiredColumns: [
       { field: 'hsn', label: 'HSN', headerMatchers: [/^hsn$/i, /^hsn\s*code$/i, /hsn.*sac/i] },
       { field: 'description', label: 'Description', headerMatchers: [/description/i] },
@@ -199,6 +205,48 @@ export async function validateGstr1TemplateBuffer(
     };
   }
 
+  if (!hasXlsxZipSignature(buffer)) {
+    return {
+      valid: false,
+      errors: [
+        `Uploaded file "${filename}" is not a valid .xlsx Excel workbook (missing ZIP/OOXML signature).`,
+      ],
+      warnings,
+      validatedSheets,
+      allSheetNames: [],
+      detectedVersion: '',
+    };
+  }
+
+  let ooxmlInfo;
+  try {
+    ooxmlInfo = await inspectXlsxOoxmlStructure(buffer);
+  } catch (err) {
+    return {
+      valid: false,
+      errors: [
+        `Could not read OOXML archive structure of "${filename}": ${err instanceof Error ? err.message : String(err)}`,
+      ],
+      warnings,
+      validatedSheets,
+      allSheetNames: [],
+      detectedVersion: '',
+    };
+  }
+
+  if (!ooxmlInfo.hasWorkbookXml || !ooxmlInfo.hasWorkbookRels) {
+    return {
+      valid: false,
+      errors: [
+        `Uploaded file "${filename}" is missing required Excel OOXML parts (xl/workbook.xml or xl/_rels/workbook.xml.rels).`,
+      ],
+      warnings,
+      validatedSheets,
+      allSheetNames: [],
+      detectedVersion: '',
+    };
+  }
+
   const workbook = new ExcelJS.Workbook();
   try {
     await workbook.xlsx.load(buffer as unknown as ArrayBuffer);
@@ -215,7 +263,10 @@ export async function validateGstr1TemplateBuffer(
     };
   }
 
-  const allSheetNames = workbook.worksheets.map((ws) => ws.name);
+  const allSheetNames =
+    ooxmlInfo.sheetNames.length > 0
+      ? ooxmlInfo.sheetNames
+      : workbook.worksheets.map((ws) => ws.name);
   if (allSheetNames.length === 0) {
     return {
       valid: false,
@@ -279,6 +330,13 @@ export async function validateGstr1TemplateBuffer(
       );
     }
 
+    if (!ooxmlInfo.sheetPathsByName.has(ws.name)) {
+      errors.push(
+        `Worksheet "${ws.name}" could not be mapped to an internal xl/worksheets XML part in xl/workbook.xml.`
+      );
+      continue;
+    }
+
     validatedSheets.push({
       logicalKey: req.logicalKey,
       sheetName: ws.name,
@@ -294,6 +352,22 @@ export async function validateGstr1TemplateBuffer(
     if (!hasRateCol) {
       warnings.push(
         `Worksheet "${hsnMeta.sheetName}" does not contain a "Rate" column; HSN rows will still be grouped by HSN, Description, UQC, and Rate, with values written to matching columns.`
+      );
+    }
+  }
+
+  // Check if CDNR includes official Reverse Charge and Note Supply Type columns
+  const cdnrMeta = validatedSheets.find((s) => s.logicalKey === 'cdnr');
+  if (cdnrMeta) {
+    const normCdnrHeaders = cdnrMeta.headers.map(normHeader);
+    if (!normCdnrHeaders.some((h) => /reverse\s*charge/i.test(h))) {
+      warnings.push(
+        `Worksheet "${cdnrMeta.sheetName}" does not contain a "Reverse Charge" column.`
+      );
+    }
+    if (!normCdnrHeaders.some((h) => /note\s*supply\s*type/i.test(h))) {
+      warnings.push(
+        `Worksheet "${cdnrMeta.sheetName}" does not contain a "Note Supply Type" column.`
       );
     }
   }
@@ -323,7 +397,21 @@ export async function saveGstr1TemplateFile(params: {
   };
 }
 
-export async function readGstr1TemplateFile(storedFilePath: string): Promise<Buffer> {
+export async function readGstr1TemplateFile(
+  storedFilePath: string,
+  templateLabel?: string
+): Promise<Buffer> {
   const fullPath = resolveSafeStoragePath(TEMPLATES_DIR, storedFilePath);
-  return fs.readFile(fullPath);
+  try {
+    return await fs.readFile(fullPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      const label = templateLabel ? ` (${templateLabel})` : '';
+      throw new Error(
+        `Active official GSTR-1 template file${label} is missing from server storage. Ask Master Admin to re-upload and activate the official template.`
+      );
+    }
+    throw err;
+  }
 }

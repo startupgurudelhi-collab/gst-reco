@@ -1,6 +1,5 @@
 import crypto from 'crypto';
 import Decimal from 'decimal.js';
-import ExcelJS from 'exceljs';
 import fs from 'fs/promises';
 import path from 'path';
 import {
@@ -26,6 +25,10 @@ import type {
   Gstr1ValidationFinding,
   InvoiceLineItem,
 } from '../shared/types.ts';
+import {
+  patchGstr1TemplateWorkbookOoxml,
+  type OoxmlSheetPatch,
+} from './gstr1OoxmlPatcher.ts';
 import { readGstr1TemplateFile } from './gstr1Template.ts';
 import { EXPORTS_DIR, resolveSafeStoragePath } from './storage.ts';
 
@@ -791,7 +794,44 @@ export function previewAndValidateGstr1(params: {
 
     const rateBuckets = aggregateItemsByGstRate(note.items);
     const sumRateTaxable = rateBuckets.reduce((acc, b) => acc.plus(b.taxableValue), new Decimal(0));
+    const computedNoteTaxable = d(note.computedTaxableTotal);
+    if (sumRateTaxable.minus(computedNoteTaxable).abs().gt(tolerance)) {
+      blockingErrors.push({
+        recordType: recType,
+        recordId: note.id,
+        documentNumber: docNo,
+        severity: 'error',
+        code: 'NOTE_TAXABLE_TOTAL_MISMATCH',
+        message: `${note.noteType} "${docNo}": Rate-wise taxable sum (₹${fmt2(sumRateTaxable)}) does not match computed note taxable total (₹${fmt2(computedNoteTaxable)}).`,
+      });
+    }
+
     const noteValDec = d(note.computedNoteTotal);
+    const expectedNoteFromRates = rateBuckets
+      .reduce(
+        (acc, b) =>
+          acc
+            .plus(b.taxableValue)
+            .plus(b.igstAmount)
+            .plus(b.cgstAmount)
+            .plus(b.sgstAmount)
+            .plus(b.cessAmount),
+        new Decimal(0)
+      )
+      .plus(d(note.additionalCharges))
+      .minus(d(note.discountTotal))
+      .plus(d(note.roundOff));
+    if (expectedNoteFromRates.minus(noteValDec).abs().gt(tolerance)) {
+      blockingErrors.push({
+        recordType: recType,
+        recordId: note.id,
+        documentNumber: docNo,
+        severity: 'error',
+        code: 'NOTE_TOTAL_MISMATCH',
+        message: `${note.noteType} "${docNo}": Note value (₹${fmt2(noteValDec)}) disagrees with rate-wise totals + adjustments (₹${fmt2(expectedNoteFromRates)}).`,
+      });
+    }
+
     const formattedDate = formatDateGstr1(note.noteDate);
     const nTypeCode: 'C' | 'D' = note.noteType === 'Credit Note' ? 'C' : 'D';
     const sign: 1 | -1 = nTypeCode === 'C' ? -1 : 1;
@@ -917,40 +957,27 @@ export function previewAndValidateGstr1(params: {
   };
 }
 
-function isFormulaCell(cell: ExcelJS.Cell): boolean {
-  const val = cell.value;
-  if (!val || typeof val !== 'object') return false;
-  return 'formula' in val || 'sharedFormula' in val;
-}
-
 function findColumnIndex(headers: string[], matchers: RegExp[]): number {
   const normed = headers.map(normHeader);
   for (const rx of matchers) {
     const idx = normed.findIndex((h) => rx.test(h));
-    if (idx !== -1) return idx + 1; // 1-based ExcelJS column index
+    if (idx !== -1) return idx + 1; // 1-based OOXML column index
   }
   return -1;
 }
 
-function writeRowPreservingTemplate(
-  ws: ExcelJS.Worksheet,
-  rowNumber: number,
-  colValuePairs: Array<[number, string | number]>
-): void {
-  const row = ws.getRow(rowNumber);
-  for (const [colIdx, value] of colValuePairs) {
-    if (colIdx <= 0) continue;
-    const cell = row.getCell(colIdx);
-    // CRITICAL: Never overwrite existing formula cells in the official template
-    if (isFormulaCell(cell)) continue;
-    if (value === '') continue;
-    cell.value = value;
-  }
-}
+const RECEIVER_NAME_MATCHERS: RegExp[] = [
+  /receiver(?:s|\s+s)?\s+name/i,
+  /recipient(?:s|\s+s)?\s+name/i,
+  /name\s+of\s+recipient/i,
+];
 
 /**
  * Populates the actual active official GSTR-1 Excel template workbook (.xlsx)
- * preserving all worksheets, Row 1-4 headers, formulas, formatting, and untouched sheets.
+ * via surgical OOXML ZIP/XML patching:
+ * - Preserves all 21 worksheets, original styles, merged cells, formulas, dropdowns,
+ *   hidden Master/Help sheets, and <extLst>/<x14:dataValidations>.
+ * - Clears all Row 5+ sample rows on EVERY supported sheet (including sheets with 0 rows).
  */
 export async function populateGstr1TemplateWorkbook(params: {
   templateBuffer: Buffer;
@@ -958,248 +985,257 @@ export async function populateGstr1TemplateWorkbook(params: {
   prepared: Gstr1PreparedData;
 }): Promise<Buffer> {
   const { templateBuffer, template, prepared } = params;
-  const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(templateBuffer as unknown as ArrayBuffer);
 
   const getSheetMeta = (key: 'b2b' | 'b2cl' | 'b2cs' | 'cdnr' | 'cdnur' | 'hsn' | 'docs') =>
     template.validatedSheets.find((s) => s.logicalKey === key);
 
-  // 1. b2b,sez,de
-  const b2bMeta = getSheetMeta('b2b');
-  if (b2bMeta && prepared.b2bRows.length > 0) {
-    const ws = workbook.getWorksheet(b2bMeta.sheetName);
-    if (ws) {
-      const h = b2bMeta.headers;
-      const cGstin = findColumnIndex(h, [/gstin.*recipient/i, /^gstin/i]);
-      const cName = findColumnIndex(h, [/receiver\s*name/i, /recipient\s*name/i, /name\s*of\s*recipient/i]);
-      const cInvNo = findColumnIndex(h, [/invoice\s*number/i, /invoice\s*no/i]);
-      const cInvDate = findColumnIndex(h, [/invoice\s*date/i]);
-      const cInvVal = findColumnIndex(h, [/invoice\s*value/i]);
-      const cPos = findColumnIndex(h, [/place\s*of\s*supply/i]);
-      const cRc = findColumnIndex(h, [/reverse\s*charge/i]);
-      const cAppPct = findColumnIndex(h, [/applicable.*tax\s*rate/i]);
-      const cInvType = findColumnIndex(h, [/invoice\s*type/i]);
-      const cEcom = findColumnIndex(h, [/e\s*commerce\s*gstin/i]);
-      const cRate = findColumnIndex(h, [/^rate(?:\s*%)?$/i, /^tax\s*rate(?:\s*%)?$/i]);
-      const cTaxable = findColumnIndex(h, [/taxable\s*value/i]);
-      const cCess = findColumnIndex(h, [/\bcess\b/i]);
+  const patches: OoxmlSheetPatch[] = [];
 
-      prepared.b2bRows.forEach((r, idx) => {
-        writeRowPreservingTemplate(ws, b2bMeta.headerRow + 1 + idx, [
-          [cGstin, r.gstin],
-          [cName, r.receiverName],
-          [cInvNo, r.invoiceNumber],
-          [cInvDate, r.invoiceDate],
-          [cInvVal, r.invoiceValue],
-          [cPos, r.placeOfSupply],
-          [cRc, r.reverseCharge],
-          [cAppPct, r.applicablePct],
-          [cInvType, r.invoiceType],
-          [cEcom, r.ecommerceGstin],
-          [cRate, r.rate],
-          [cTaxable, r.taxableValue],
-          [cCess, r.cessAmount],
-        ]);
-      });
-    }
+  // 1. b2b,sez,de (always patched so sample rows are cleared even if 0 rows)
+  const b2bMeta = getSheetMeta('b2b');
+  if (b2bMeta) {
+    const h = b2bMeta.headers;
+    const cGstin = findColumnIndex(h, [/gstin.*recipient/i, /^gstin/i]);
+    const cName = findColumnIndex(h, RECEIVER_NAME_MATCHERS);
+    const cInvNo = findColumnIndex(h, [/invoice\s*number/i, /invoice\s*no/i]);
+    const cInvDate = findColumnIndex(h, [/invoice\s*date/i]);
+    const cInvVal = findColumnIndex(h, [/invoice\s*value/i]);
+    const cPos = findColumnIndex(h, [/place\s*of\s*supply/i]);
+    const cRc = findColumnIndex(h, [/reverse\s*charge/i]);
+    const cAppPct = findColumnIndex(h, [/applicable.*tax\s*rate/i]);
+    const cInvType = findColumnIndex(h, [/invoice\s*type/i]);
+    const cEcom = findColumnIndex(h, [/e\s*commerce\s*gstin/i]);
+    const cRate = findColumnIndex(h, [/^rate(?:\s*%)?$/i, /^tax\s*rate(?:\s*%)?$/i]);
+    const cTaxable = findColumnIndex(h, [/taxable\s*value/i]);
+    const cCess = findColumnIndex(h, [/\bcess\b/i]);
+
+    patches.push({
+      sheetName: b2bMeta.sheetName,
+      headerRow: b2bMeta.headerRow,
+      rows: prepared.b2bRows.map((r) => [
+        [cGstin, r.gstin],
+        [cName, r.receiverName],
+        [cInvNo, r.invoiceNumber],
+        [cInvDate, r.invoiceDate],
+        [cInvVal, r.invoiceValue],
+        [cPos, r.placeOfSupply],
+        [cRc, r.reverseCharge],
+        [cAppPct, r.applicablePct],
+        [cInvType, r.invoiceType],
+        [cEcom, r.ecommerceGstin],
+        [cRate, r.rate],
+        [cTaxable, r.taxableValue],
+        [cCess, r.cessAmount],
+      ]),
+    });
   }
 
   // 2. b2cl
   const b2clMeta = getSheetMeta('b2cl');
-  if (b2clMeta && prepared.b2clRows.length > 0) {
-    const ws = workbook.getWorksheet(b2clMeta.sheetName);
-    if (ws) {
-      const h = b2clMeta.headers;
-      const cInvNo = findColumnIndex(h, [/invoice\s*number/i, /invoice\s*no/i]);
-      const cInvDate = findColumnIndex(h, [/invoice\s*date/i]);
-      const cInvVal = findColumnIndex(h, [/invoice\s*value/i]);
-      const cPos = findColumnIndex(h, [/place\s*of\s*supply/i]);
-      const cAppPct = findColumnIndex(h, [/applicable.*tax\s*rate/i]);
-      const cRate = findColumnIndex(h, [/^rate(?:\s*%)?$/i, /^tax\s*rate(?:\s*%)?$/i]);
-      const cTaxable = findColumnIndex(h, [/taxable\s*value/i]);
-      const cCess = findColumnIndex(h, [/\bcess\b/i]);
-      const cEcom = findColumnIndex(h, [/e\s*commerce\s*gstin/i]);
+  if (b2clMeta) {
+    const h = b2clMeta.headers;
+    const cInvNo = findColumnIndex(h, [/invoice\s*number/i, /invoice\s*no/i]);
+    const cInvDate = findColumnIndex(h, [/invoice\s*date/i]);
+    const cInvVal = findColumnIndex(h, [/invoice\s*value/i]);
+    const cPos = findColumnIndex(h, [/place\s*of\s*supply/i]);
+    const cAppPct = findColumnIndex(h, [/applicable.*tax\s*rate/i]);
+    const cRate = findColumnIndex(h, [/^rate(?:\s*%)?$/i, /^tax\s*rate(?:\s*%)?$/i]);
+    const cTaxable = findColumnIndex(h, [/taxable\s*value/i]);
+    const cCess = findColumnIndex(h, [/\bcess\b/i]);
+    const cEcom = findColumnIndex(h, [/e\s*commerce\s*gstin/i]);
 
-      prepared.b2clRows.forEach((r, idx) => {
-        writeRowPreservingTemplate(ws, b2clMeta.headerRow + 1 + idx, [
-          [cInvNo, r.invoiceNumber],
-          [cInvDate, r.invoiceDate],
-          [cInvVal, r.invoiceValue],
-          [cPos, r.placeOfSupply],
-          [cAppPct, r.applicablePct],
-          [cRate, r.rate],
-          [cTaxable, r.taxableValue],
-          [cCess, r.cessAmount],
-          [cEcom, r.ecommerceGstin],
-        ]);
-      });
-    }
+    patches.push({
+      sheetName: b2clMeta.sheetName,
+      headerRow: b2clMeta.headerRow,
+      rows: prepared.b2clRows.map((r) => [
+        [cInvNo, r.invoiceNumber],
+        [cInvDate, r.invoiceDate],
+        [cInvVal, r.invoiceValue],
+        [cPos, r.placeOfSupply],
+        [cAppPct, r.applicablePct],
+        [cRate, r.rate],
+        [cTaxable, r.taxableValue],
+        [cCess, r.cessAmount],
+        [cEcom, r.ecommerceGstin],
+      ]),
+    });
   }
 
   // 3. b2cs
   const b2csMeta = getSheetMeta('b2cs');
-  if (b2csMeta && prepared.b2csRows.length > 0) {
-    const ws = workbook.getWorksheet(b2csMeta.sheetName);
-    if (ws) {
-      const h = b2csMeta.headers;
-      const cType = findColumnIndex(h, [/^type$/i]);
-      const cPos = findColumnIndex(h, [/place\s*of\s*supply/i]);
-      const cAppPct = findColumnIndex(h, [/applicable.*tax\s*rate/i]);
-      const cRate = findColumnIndex(h, [/^rate(?:\s*%)?$/i, /^tax\s*rate(?:\s*%)?$/i]);
-      const cTaxable = findColumnIndex(h, [/taxable\s*value/i]);
-      const cCess = findColumnIndex(h, [/\bcess\b/i]);
-      const cEcom = findColumnIndex(h, [/e\s*commerce\s*gstin/i]);
+  if (b2csMeta) {
+    const h = b2csMeta.headers;
+    const cType = findColumnIndex(h, [/^type$/i]);
+    const cPos = findColumnIndex(h, [/place\s*of\s*supply/i]);
+    const cAppPct = findColumnIndex(h, [/applicable.*tax\s*rate/i]);
+    const cRate = findColumnIndex(h, [/^rate(?:\s*%)?$/i, /^tax\s*rate(?:\s*%)?$/i]);
+    const cTaxable = findColumnIndex(h, [/taxable\s*value/i]);
+    const cCess = findColumnIndex(h, [/\bcess\b/i]);
+    const cEcom = findColumnIndex(h, [/e\s*commerce\s*gstin/i]);
 
-      prepared.b2csRows.forEach((r, idx) => {
-        writeRowPreservingTemplate(ws, b2csMeta.headerRow + 1 + idx, [
-          [cType, r.type],
-          [cPos, r.placeOfSupply],
-          [cAppPct, r.applicablePct],
-          [cRate, r.rate],
-          [cTaxable, r.taxableValue],
-          [cCess, r.cessAmount],
-          [cEcom, r.ecommerceGstin],
-        ]);
-      });
-    }
+    patches.push({
+      sheetName: b2csMeta.sheetName,
+      headerRow: b2csMeta.headerRow,
+      rows: prepared.b2csRows.map((r) => [
+        [cType, r.type],
+        [cPos, r.placeOfSupply],
+        [cAppPct, r.applicablePct],
+        [cRate, r.rate],
+        [cTaxable, r.taxableValue],
+        [cCess, r.cessAmount],
+        [cEcom, r.ecommerceGstin],
+      ]),
+    });
   }
 
   // 4. cdnr
   const cdnrMeta = getSheetMeta('cdnr');
-  if (cdnrMeta && prepared.cdnrRows.length > 0) {
-    const ws = workbook.getWorksheet(cdnrMeta.sheetName);
-    if (ws) {
-      const h = cdnrMeta.headers;
-      const cGstin = findColumnIndex(h, [/gstin.*recipient/i, /^gstin/i]);
-      const cName = findColumnIndex(h, [/receiver\s*name/i, /recipient\s*name/i, /name\s*of\s*recipient/i]);
-      const cNoteNo = findColumnIndex(h, [/note.*number/i, /document\/?note\s*number/i, /note\/?voucher\s*number/i]);
-      const cNoteDate = findColumnIndex(h, [/note.*date/i, /document\/?note\s*date/i]);
-      const cNoteType = findColumnIndex(h, [/note\s*type/i, /document\s*type/i]);
-      const cPos = findColumnIndex(h, [/place\s*of\s*supply/i]);
-      const cRc = findColumnIndex(h, [/reverse\s*charge/i]);
-      const cSupplyType = findColumnIndex(h, [/note\s*supply\s*type/i]);
-      const cNoteVal = findColumnIndex(h, [/note.*value/i]);
-      const cAppPct = findColumnIndex(h, [/applicable.*tax\s*rate/i]);
-      const cRate = findColumnIndex(h, [/^rate(?:\s*%)?$/i, /^tax\s*rate(?:\s*%)?$/i]);
-      const cTaxable = findColumnIndex(h, [/taxable\s*value/i]);
-      const cCess = findColumnIndex(h, [/\bcess\b/i]);
+  if (cdnrMeta) {
+    const h = cdnrMeta.headers;
+    const cGstin = findColumnIndex(h, [/gstin.*recipient/i, /^gstin/i]);
+    const cName = findColumnIndex(h, RECEIVER_NAME_MATCHERS);
+    const cNoteNo = findColumnIndex(h, [
+      /note.*number/i,
+      /document\/?note\s*number/i,
+      /note\/?voucher\s*number/i,
+    ]);
+    const cNoteDate = findColumnIndex(h, [/note.*date/i, /document\/?note\s*date/i]);
+    const cNoteType = findColumnIndex(h, [/note\s*type/i, /document\s*type/i]);
+    const cPos = findColumnIndex(h, [/place\s*of\s*supply/i]);
+    const cRc = findColumnIndex(h, [/reverse\s*charge/i]);
+    const cSupplyType = findColumnIndex(h, [/note\s*supply\s*type/i]);
+    const cNoteVal = findColumnIndex(h, [/note.*value/i]);
+    const cAppPct = findColumnIndex(h, [/applicable.*tax\s*rate/i]);
+    const cRate = findColumnIndex(h, [/^rate(?:\s*%)?$/i, /^tax\s*rate(?:\s*%)?$/i]);
+    const cTaxable = findColumnIndex(h, [/taxable\s*value/i]);
+    const cCess = findColumnIndex(h, [/\bcess\b/i]);
 
-      prepared.cdnrRows.forEach((r, idx) => {
-        writeRowPreservingTemplate(ws, cdnrMeta.headerRow + 1 + idx, [
-          [cGstin, r.gstin],
-          [cName, r.receiverName],
-          [cNoteNo, r.noteNumber],
-          [cNoteDate, r.noteDate],
-          [cNoteType, r.noteType],
-          [cPos, r.placeOfSupply],
-          [cRc, r.reverseCharge],
-          [cSupplyType, r.noteSupplyType],
-          [cNoteVal, r.noteValue],
-          [cAppPct, r.applicablePct],
-          [cRate, r.rate],
-          [cTaxable, r.taxableValue],
-          [cCess, r.cessAmount],
-        ]);
-      });
-    }
+    patches.push({
+      sheetName: cdnrMeta.sheetName,
+      headerRow: cdnrMeta.headerRow,
+      rows: prepared.cdnrRows.map((r) => [
+        [cGstin, r.gstin],
+        [cName, r.receiverName],
+        [cNoteNo, r.noteNumber],
+        [cNoteDate, r.noteDate],
+        [cNoteType, r.noteType],
+        [cPos, r.placeOfSupply],
+        [cRc, r.reverseCharge],
+        [cSupplyType, r.noteSupplyType],
+        [cNoteVal, r.noteValue],
+        [cAppPct, r.applicablePct],
+        [cRate, r.rate],
+        [cTaxable, r.taxableValue],
+        [cCess, r.cessAmount],
+      ]),
+    });
   }
 
   // 5. cdnur
   const cdnurMeta = getSheetMeta('cdnur');
-  if (cdnurMeta && prepared.cdnurRows.length > 0) {
-    const ws = workbook.getWorksheet(cdnurMeta.sheetName);
-    if (ws) {
-      const h = cdnurMeta.headers;
-      const cUrType = findColumnIndex(h, [/ur\s*type/i]);
-      const cNoteNo = findColumnIndex(h, [/note.*number/i, /document\/?note\s*number/i, /note\/?voucher\s*number/i]);
-      const cNoteDate = findColumnIndex(h, [/note.*date/i, /document\/?note\s*date/i]);
-      const cNoteType = findColumnIndex(h, [/note\s*type/i, /document\s*type/i]);
-      const cPos = findColumnIndex(h, [/place\s*of\s*supply/i]);
-      const cNoteVal = findColumnIndex(h, [/note.*value/i]);
-      const cAppPct = findColumnIndex(h, [/applicable.*tax\s*rate/i]);
-      const cRate = findColumnIndex(h, [/^rate(?:\s*%)?$/i, /^tax\s*rate(?:\s*%)?$/i]);
-      const cTaxable = findColumnIndex(h, [/taxable\s*value/i]);
-      const cCess = findColumnIndex(h, [/\bcess\b/i]);
+  if (cdnurMeta) {
+    const h = cdnurMeta.headers;
+    const cUrType = findColumnIndex(h, [/ur\s*type/i]);
+    const cNoteNo = findColumnIndex(h, [
+      /note.*number/i,
+      /document\/?note\s*number/i,
+      /note\/?voucher\s*number/i,
+    ]);
+    const cNoteDate = findColumnIndex(h, [/note.*date/i, /document\/?note\s*date/i]);
+    const cNoteType = findColumnIndex(h, [/note\s*type/i, /document\s*type/i]);
+    const cPos = findColumnIndex(h, [/place\s*of\s*supply/i]);
+    const cNoteVal = findColumnIndex(h, [/note.*value/i]);
+    const cAppPct = findColumnIndex(h, [/applicable.*tax\s*rate/i]);
+    const cRate = findColumnIndex(h, [/^rate(?:\s*%)?$/i, /^tax\s*rate(?:\s*%)?$/i]);
+    const cTaxable = findColumnIndex(h, [/taxable\s*value/i]);
+    const cCess = findColumnIndex(h, [/\bcess\b/i]);
 
-      prepared.cdnurRows.forEach((r, idx) => {
-        writeRowPreservingTemplate(ws, cdnurMeta.headerRow + 1 + idx, [
-          [cUrType, r.urType],
-          [cNoteNo, r.noteNumber],
-          [cNoteDate, r.noteDate],
-          [cNoteType, r.noteType],
-          [cPos, r.placeOfSupply],
-          [cNoteVal, r.noteValue],
-          [cAppPct, r.applicablePct],
-          [cRate, r.rate],
-          [cTaxable, r.taxableValue],
-          [cCess, r.cessAmount],
-        ]);
-      });
-    }
+    patches.push({
+      sheetName: cdnurMeta.sheetName,
+      headerRow: cdnurMeta.headerRow,
+      rows: prepared.cdnurRows.map((r) => [
+        [cUrType, r.urType],
+        [cNoteNo, r.noteNumber],
+        [cNoteDate, r.noteDate],
+        [cNoteType, r.noteType],
+        [cPos, r.placeOfSupply],
+        [cNoteVal, r.noteValue],
+        [cAppPct, r.applicablePct],
+        [cRate, r.rate],
+        [cTaxable, r.taxableValue],
+        [cCess, r.cessAmount],
+      ]),
+    });
   }
 
-  // 6. hsn
+  // 6. hsn (single official "hsn" worksheet)
   const hsnMeta = getSheetMeta('hsn');
-  if (hsnMeta && prepared.hsnRows.length > 0) {
-    const ws = workbook.getWorksheet(hsnMeta.sheetName);
-    if (ws) {
-      const h = hsnMeta.headers;
-      const cHsn = findColumnIndex(h, [/^hsn$/i, /^hsn\s*code$/i, /hsn.*sac/i]);
-      const cDesc = findColumnIndex(h, [/description/i]);
-      const cUqc = findColumnIndex(h, [/^uqc$/i, /\buqc\b/i]);
-      const cQty = findColumnIndex(h, [/total\s*quantity/i]);
-      const cTotalVal = findColumnIndex(h, [/total\s*value/i]);
-      const cRate = findColumnIndex(h, [/^rate(?:\s*%)?$/i, /^tax\s*rate(?:\s*%)?$/i]);
-      const cTaxable = findColumnIndex(h, [/taxable\s*value/i]);
-      const cIgst = findColumnIndex(h, [/integrated\s*tax/i]);
-      const cCgst = findColumnIndex(h, [/central\s*tax/i]);
-      const cSgst = findColumnIndex(h, [/state.*ut\s*tax/i, /state\s*tax/i]);
-      const cCess = findColumnIndex(h, [/\bcess\b/i]);
+  if (hsnMeta) {
+    const h = hsnMeta.headers;
+    const cHsn = findColumnIndex(h, [/^hsn$/i, /^hsn\s*code$/i, /hsn.*sac/i]);
+    const cDesc = findColumnIndex(h, [/description/i]);
+    const cUqc = findColumnIndex(h, [/^uqc$/i, /\buqc\b/i]);
+    const cQty = findColumnIndex(h, [/total\s*quantity/i]);
+    const cTotalVal = findColumnIndex(h, [/total\s*value/i]);
+    const cRate = findColumnIndex(h, [/^rate(?:\s*%)?$/i, /^tax\s*rate(?:\s*%)?$/i]);
+    const cTaxable = findColumnIndex(h, [/taxable\s*value/i]);
+    const cIgst = findColumnIndex(h, [/integrated\s*tax/i]);
+    const cCgst = findColumnIndex(h, [/central\s*tax/i]);
+    const cSgst = findColumnIndex(h, [/state.*ut\s*tax/i, /state\s*tax/i]);
+    const cCess = findColumnIndex(h, [/\bcess\b/i]);
 
-      prepared.hsnRows.forEach((r, idx) => {
-        writeRowPreservingTemplate(ws, hsnMeta.headerRow + 1 + idx, [
-          [cHsn, r.hsn],
-          [cDesc, r.description],
-          [cUqc, r.uqc],
-          [cQty, r.totalQuantity],
-          [cTotalVal, r.totalValue],
-          [cRate, r.rate],
-          [cTaxable, r.taxableValue],
-          [cIgst, r.igst],
-          [cCgst, r.cgst],
-          [cSgst, r.sgst],
-          [cCess, r.cess],
-        ]);
-      });
-    }
+    patches.push({
+      sheetName: hsnMeta.sheetName,
+      headerRow: hsnMeta.headerRow,
+      rows: prepared.hsnRows.map((r) => [
+        [cHsn, r.hsn],
+        [cDesc, r.description],
+        [cUqc, r.uqc],
+        [cQty, r.totalQuantity],
+        [cTotalVal, r.totalValue],
+        [cRate, r.rate],
+        [cTaxable, r.taxableValue],
+        [cIgst, r.igst],
+        [cCgst, r.cgst],
+        [cSgst, r.sgst],
+        [cCess, r.cess],
+      ]),
+    });
   }
 
   // 7. docs
   const docsMeta = getSheetMeta('docs');
-  if (docsMeta && prepared.docsRows.length > 0) {
-    const ws = workbook.getWorksheet(docsMeta.sheetName);
-    if (ws) {
-      const h = docsMeta.headers;
-      const cNature = findColumnIndex(h, [/nature\s*of\s*document/i]);
-      const cFrom = findColumnIndex(h, [/sr\.?\s*no\.?\s*from/i]);
-      const cTo = findColumnIndex(h, [/sr\.?\s*no\.?\s*to/i]);
-      const cTotal = findColumnIndex(h, [/total\s*number/i]);
-      const cCancelled = findColumnIndex(h, [/cancelled/i]);
+  if (docsMeta) {
+    const h = docsMeta.headers;
+    const cNature = findColumnIndex(h, [/nature\s*of\s*document/i]);
+    const cFrom = findColumnIndex(h, [/sr\.?\s*no\.?\s*from/i]);
+    const cTo = findColumnIndex(h, [/sr\.?\s*no\.?\s*to/i]);
+    const cTotal = findColumnIndex(h, [/total\s*number/i]);
+    const cCancelled = findColumnIndex(h, [/cancelled/i]);
 
-      prepared.docsRows.forEach((r, idx) => {
-        writeRowPreservingTemplate(ws, docsMeta.headerRow + 1 + idx, [
-          [cNature, r.natureOfDocument],
-          [cFrom, r.srNoFrom],
-          [cTo, r.srNoTo],
-          [cTotal, r.totalNumber],
-          [cCancelled, r.cancelled],
-        ]);
-      });
-    }
+    patches.push({
+      sheetName: docsMeta.sheetName,
+      headerRow: docsMeta.headerRow,
+      rows: prepared.docsRows.map((r) => [
+        [cNature, r.natureOfDocument],
+        [cFrom, r.srNoFrom],
+        [cTo, r.srNoTo],
+        [cTotal, r.totalNumber],
+        [cCancelled, r.cancelled],
+      ]),
+    });
   }
 
-  const outArrayBuffer = await workbook.xlsx.writeBuffer();
-  return Buffer.from(outArrayBuffer);
+  if (patches.length !== 7) {
+    throw new Error(
+      `Active GSTR-1 template metadata is incomplete (expected 7 supported worksheets, found ${patches.length}). Ask Master Admin to re-upload and activate the official template.`
+    );
+  }
+
+  return patchGstr1TemplateWorkbookOoxml({
+    templateBuffer,
+    patches,
+  });
 }
 
 export async function generateAndSaveGstr1Excel(params: {
@@ -1231,7 +1267,10 @@ export async function generateAndSaveGstr1Excel(params: {
     throw new Error(firstMsg);
   }
 
-  const templateBuffer = await readGstr1TemplateFile(params.activeTemplate.storedFilePath);
+  const templateBuffer = await readGstr1TemplateFile(
+    params.activeTemplate.storedFilePath,
+    `"${params.activeTemplate.filename}" ${params.activeTemplate.version}`
+  );
   const outputBuffer = await populateGstr1TemplateWorkbook({
     templateBuffer,
     template: params.activeTemplate,

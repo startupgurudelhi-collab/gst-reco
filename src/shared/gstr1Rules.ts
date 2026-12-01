@@ -376,10 +376,19 @@ export function classifySalesInvoiceForGstr1(
   // If a Credit/Debit Note accidentally sits in extracted_invoices, route to CDNR/CDNUR — never B2B/B2C
   if (inv.docType === 'Credit Note' || inv.docType === 'Debit Note') {
     if (recCheck.validFormat) {
+      const supplyType = inv.gstr1SupplyType || 'Regular';
+      const mappedNoteSupplyType =
+        supplyType === 'SEZ with payment'
+          ? 'SEZ supplies with payment'
+          : supplyType === 'SEZ without payment'
+            ? 'SEZ supplies without payment'
+            : supplyType === 'Deemed Export'
+              ? 'Deemed Exp'
+              : 'Regular B2B';
       return {
         bucket: 'cdnr',
         pos,
-        invoiceType: inv.gstr1SupplyType || 'Regular',
+        invoiceType: mappedNoteSupplyType,
         isInterstate,
       };
     }
