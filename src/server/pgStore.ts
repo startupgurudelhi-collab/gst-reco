@@ -548,6 +548,29 @@ export async function loadStateFromPg(executor: Pick<PgClientLike, 'query'>): Pr
       r.validation_summary && typeof r.validation_summary === 'object'
         ? (r.validation_summary as Gstr1TemplateRecord['validationSummary'])
         : { allSheetNames: [] },
+    ...(r.schema_version !== null && r.schema_version !== undefined
+      ? { schemaVersion: Number(r.schema_version) }
+      : {}),
+    ...(r.structure_fingerprint ? { structureFingerprint: String(r.structure_fingerprint) } : {}),
+    ...(r.discovered_schema && typeof r.discovered_schema === 'object'
+      ? {
+          discoveredSchema: r.discovered_schema as Gstr1TemplateRecord['discoveredSchema'],
+        }
+      : {}),
+    ...(r.mapping_config && typeof r.mapping_config === 'object'
+      ? { mappingConfig: r.mapping_config as Gstr1TemplateRecord['mappingConfig'] }
+      : {}),
+    ...(r.compatibility_report && typeof r.compatibility_report === 'object'
+      ? {
+          compatibilityReport:
+            r.compatibility_report as Gstr1TemplateRecord['compatibilityReport'],
+        }
+      : {}),
+    ...(r.compared_against_template_id
+      ? { comparedAgainstTemplateId: String(r.compared_against_template_id) }
+      : {}),
+    ...(r.mapping_updated_by ? { mappingUpdatedBy: String(r.mapping_updated_by) } : {}),
+    ...(r.mapping_updated_at ? { mappingUpdatedAt: toIsoString(r.mapping_updated_at) } : {}),
     uploadedBy: r.uploaded_by ? String(r.uploaded_by) : '',
     uploadedAt: toIsoString(r.uploaded_at),
     ...(r.activated_at ? { activatedAt: toIsoString(r.activated_at) } : {}),
@@ -564,6 +587,9 @@ export async function loadStateFromPg(executor: Pick<PgClientLike, 'query'>): Pr
     filename: String(r.filename),
     storedFilePath: String(r.stored_file_path),
     summary: r.summary as Gstr1ExportRecord['summary'],
+    ...(r.mapping_snapshot && typeof r.mapping_snapshot === 'object'
+      ? { mappingSnapshot: r.mapping_snapshot as Gstr1ExportRecord['mappingSnapshot'] }
+      : {}),
     generatedBy: r.generated_by ? String(r.generated_by) : '',
     createdAt: toIsoString(r.created_at),
   }));
@@ -1283,24 +1309,50 @@ export async function applyStateDiffToPg(
     }
   }
 
-  // 7c. Upsert gstr1_templates
-  for (const tpl of after.gstr1Templates || []) {
+  // 7c. Upsert gstr1_templates (sorted chronologically so self-referencing compared_against_template_id parents exist first)
+  const sortedTemplates = [...(after.gstr1Templates || [])].sort((a, b) =>
+    a.uploadedAt.localeCompare(b.uploadedAt)
+  );
+  const validTemplateIds = new Set(sortedTemplates.map((t) => t.id));
+  for (const tpl of sortedTemplates) {
     const prev = beforeTemplates.get(tpl.id);
     if (prev && sameJson(prev, tpl)) continue;
+
+    const comparedParentId =
+      tpl.comparedAgainstTemplateId &&
+      tpl.comparedAgainstTemplateId !== tpl.id &&
+      validTemplateIds.has(tpl.comparedAgainstTemplateId)
+        ? toNullableUuid(tpl.comparedAgainstTemplateId)
+        : null;
 
     await client.query(
       `INSERT INTO gstr1_templates (
          id, filename, version, stored_file_path, file_size_bytes, status,
-         validated_sheets, validation_summary, uploaded_by, uploaded_at, activated_at, deactivated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9, $10, $11, $12)
+         validated_sheets, validation_summary,
+         schema_version, structure_fingerprint, discovered_schema, mapping_config,
+         compatibility_report, compared_against_template_id, mapping_updated_by, mapping_updated_at,
+         uploaded_by, uploaded_at, activated_at, deactivated_at
+       ) VALUES (
+         $1, $2, $3, $4, $5, $6,
+         $7::jsonb, $8::jsonb,
+         $9, $10, $11::jsonb, $12::jsonb,
+         $13::jsonb, $14, $15, $16,
+         $17, $18, $19, $20
+       )
        ON CONFLICT (id) DO UPDATE SET
          filename = EXCLUDED.filename,
          version = EXCLUDED.version,
-         stored_file_path = EXCLUDED.stored_file_path,
-         file_size_bytes = EXCLUDED.file_size_bytes,
          status = EXCLUDED.status,
          validated_sheets = EXCLUDED.validated_sheets,
          validation_summary = EXCLUDED.validation_summary,
+         schema_version = EXCLUDED.schema_version,
+         structure_fingerprint = EXCLUDED.structure_fingerprint,
+         discovered_schema = EXCLUDED.discovered_schema,
+         mapping_config = EXCLUDED.mapping_config,
+         compatibility_report = EXCLUDED.compatibility_report,
+         compared_against_template_id = EXCLUDED.compared_against_template_id,
+         mapping_updated_by = EXCLUDED.mapping_updated_by,
+         mapping_updated_at = EXCLUDED.mapping_updated_at,
          activated_at = EXCLUDED.activated_at,
          deactivated_at = EXCLUDED.deactivated_at`,
       [
@@ -1312,6 +1364,14 @@ export async function applyStateDiffToPg(
         tpl.status,
         JSON.stringify(tpl.validatedSheets || []),
         JSON.stringify(tpl.validationSummary || { allSheetNames: [] }),
+        tpl.schemaVersion ?? 1,
+        tpl.structureFingerprint ?? null,
+        tpl.discoveredSchema ? JSON.stringify(tpl.discoveredSchema) : null,
+        tpl.mappingConfig ? JSON.stringify(tpl.mappingConfig) : null,
+        tpl.compatibilityReport ? JSON.stringify(tpl.compatibilityReport) : null,
+        comparedParentId,
+        toNullableUuid(tpl.mappingUpdatedBy, validUserIds),
+        tpl.mappingUpdatedAt ?? null,
         toNullableUuid(tpl.uploadedBy, validUserIds),
         tpl.uploadedAt,
         tpl.activatedAt ?? null,
@@ -1320,20 +1380,17 @@ export async function applyStateDiffToPg(
     );
   }
 
-  // 7d. Upsert gstr1_exports
+  // 7d. Insert immutable historical gstr1_exports (never mutate persisted exports once created)
   for (const exp of after.gstr1Exports || []) {
     const prev = beforeGstr1Exports.get(exp.id);
-    if (prev && sameJson(prev, exp)) continue;
+    if (prev) continue;
 
     await client.query(
       `INSERT INTO gstr1_exports (
          id, client_id, financial_year, return_period, template_id, template_version,
-         filename, stored_file_path, summary, generated_by, created_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)
-       ON CONFLICT (id) DO UPDATE SET
-         filename = EXCLUDED.filename,
-         stored_file_path = EXCLUDED.stored_file_path,
-         summary = EXCLUDED.summary`,
+         filename, stored_file_path, summary, mapping_snapshot, generated_by, created_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, $12)
+       ON CONFLICT (id) DO NOTHING`,
       [
         exp.id,
         exp.clientId,
@@ -1344,6 +1401,7 @@ export async function applyStateDiffToPg(
         exp.filename,
         exp.storedFilePath,
         JSON.stringify(exp.summary),
+        exp.mappingSnapshot ? JSON.stringify(exp.mappingSnapshot) : null,
         toNullableUuid(exp.generatedBy, validUserIds),
         exp.createdAt,
       ]

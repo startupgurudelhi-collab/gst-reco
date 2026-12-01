@@ -404,6 +404,161 @@ export interface CreditDebitNoteRecord {
   updatedAt: string;
 }
 
+export type Gstr1DatasetKey =
+  | 'b2b_sez_de'
+  | 'b2cl'
+  | 'b2cs'
+  | 'cdnr'
+  | 'cdnur'
+  | 'hsn_combined'
+  | 'hsn_b2b'
+  | 'hsn_b2c'
+  | 'docs';
+
+export type Gstr1HsnMode = 'single' | 'split' | 'none';
+
+export type Gstr1SheetVisibility = 'visible' | 'hidden' | 'veryHidden';
+
+export type Gstr1SheetClassification =
+  | 'required'
+  | 'optional'
+  | 'conditional'
+  | 'unsupported_preserve'
+  | 'unmapped_new';
+
+export type Gstr1SampleRowPolicy =
+  | 'clear_and_populate'
+  | 'clear_sample_only'
+  | 'preserve_untouched';
+
+export interface Gstr1DiscoveredColumn {
+  colIndex: number; // 1-based OOXML column index
+  colLetter: string;
+  rawHeader: string;
+  normalizedHeader: string;
+  sampleStyleId?: string;
+  hasFormulaInDataRows: boolean;
+  detectedSampleType: 'text' | 'number' | 'date' | 'formula' | 'empty';
+  samplePreview: string[];
+}
+
+export interface Gstr1DiscoveredSheet {
+  sheetName: string;
+  sheetId: string;
+  zipPath: string;
+  orderIndex: number;
+  visibility: Gstr1SheetVisibility;
+  detectedHeaderRow: number; // 1-based
+  headerDetectionConfidence: 'high' | 'medium' | 'low';
+  columns: Gstr1DiscoveredColumn[];
+  sampleRowStart: number;
+  sampleRowEnd: number;
+  sampleRowCount: number;
+  formulaCellCountHeader: number;
+  formulaCellCountData: number;
+  mergedCellRanges: string[];
+  hasDataValidations: boolean;
+  dataValidationCount: number;
+  hasX14DataValidations: boolean;
+  x14DataValidationCount: number;
+  x14FormulaRefs: string[];
+  rowCountTotal: number;
+}
+
+export interface Gstr1DiscoveredWorkbookSchema {
+  schemaVersion: 2;
+  detectedVersion: string;
+  structureFingerprint: string;
+  sheetCount: number;
+  sheets: Gstr1DiscoveredSheet[];
+  hasCalcChain: boolean;
+  hasStylesXml: boolean;
+  hasSharedStringsXml: boolean;
+  masterLookupPreview?: Record<string, string[]>;
+}
+
+export interface Gstr1ColumnMappingEntry {
+  colIndex: number; // 1-based OOXML column index
+  colLetter: string;
+  headerText: string;
+}
+
+export interface Gstr1SheetMappingEntry {
+  sheetName: string;
+  classification: Gstr1SheetClassification;
+  sampleRowPolicy: Gstr1SampleRowPolicy;
+  datasetKey?: Gstr1DatasetKey;
+  headerRow: number; // 1-based; Admin-overridable
+  columnMappings: Record<string, Gstr1ColumnMappingEntry>;
+  autoMatched: boolean;
+  requiresCodeEnhancement?: boolean;
+  enhancementReason?: string;
+  acknowledgedByAdmin?: boolean;
+  suggestedDatasetKey?: Gstr1DatasetKey;
+  suggestedSimilarity?: number;
+}
+
+export interface Gstr1TemplateMappingConfig {
+  schemaVersion: 2;
+  hsnMode: Gstr1HsnMode;
+  sheets: Gstr1SheetMappingEntry[];
+  acknowledgedUnmappedSheets: string[];
+}
+
+export interface Gstr1CompatibilitySheetDiff {
+  sheetName: string;
+  status: 'added' | 'removed' | 'renamed_or_split' | 'changed';
+  previousSheetName?: string;
+  relatedSheetNames?: string[];
+  datasetKey?: Gstr1DatasetKey;
+  classification?: Gstr1SheetClassification;
+  sampleRowCount?: number;
+  headerRowBefore?: number;
+  headerRowAfter?: number;
+  addedColumns?: string[];
+  removedColumns?: string[];
+  reorderedColumns?: boolean;
+  visibilityBefore?: Gstr1SheetVisibility;
+  visibilityAfter?: Gstr1SheetVisibility;
+  details: string;
+}
+
+export interface Gstr1CodeEnhancementNotice {
+  sheetName: string;
+  label: string;
+  reason: string;
+  sampleRowCount: number;
+}
+
+export interface Gstr1CompatibilityReport {
+  comparedAgainstTemplateId?: string;
+  comparedAgainstVersion?: string;
+  comparedAgainstFilename?: string;
+  generatedAt: string;
+  previousSheetCount?: number;
+  newSheetCount: number;
+  hsnModeBefore?: Gstr1HsnMode;
+  hsnModeAfter: Gstr1HsnMode;
+  addedSheets: Gstr1CompatibilitySheetDiff[];
+  removedSheets: Gstr1CompatibilitySheetDiff[];
+  renamedOrSplitSheets: Gstr1CompatibilitySheetDiff[];
+  changedSheets: Gstr1CompatibilitySheetDiff[];
+  codeEnhancementNotices: Gstr1CodeEnhancementNotice[];
+  readiness: 'ready' | 'needs_review' | 'blocked';
+  blockers: string[];
+  warnings: string[];
+}
+
+export interface Gstr1MappingValidationResult {
+  valid: boolean;
+  readiness: 'ready' | 'needs_review' | 'blocked';
+  errors: string[];
+  warnings: string[];
+  hsnMode: Gstr1HsnMode;
+  mappedDatasetKeys: Gstr1DatasetKey[];
+  unacknowledgedSheets: string[];
+}
+
 export interface Gstr1TemplateSheetMeta {
   logicalKey: 'b2b' | 'b2cl' | 'b2cs' | 'cdnr' | 'cdnur' | 'hsn' | 'docs';
   sheetName: string;
@@ -417,12 +572,20 @@ export interface Gstr1TemplateRecord {
   version: string;
   storedFilePath: string;
   fileSizeBytes: number;
-  status: 'active' | 'inactive';
+  status: 'draft' | 'active' | 'inactive';
   validatedSheets: Gstr1TemplateSheetMeta[];
   validationSummary: {
     allSheetNames: string[];
     warnings?: string[];
   };
+  schemaVersion?: number;
+  structureFingerprint?: string;
+  discoveredSchema?: Gstr1DiscoveredWorkbookSchema;
+  mappingConfig?: Gstr1TemplateMappingConfig;
+  compatibilityReport?: Gstr1CompatibilityReport;
+  comparedAgainstTemplateId?: string;
+  mappingUpdatedBy?: string;
+  mappingUpdatedAt?: string;
   uploadedBy: string;
   uploadedAt: string;
   activatedAt?: string;
@@ -436,6 +599,15 @@ export interface Gstr1ValidationFinding {
   severity: 'error' | 'warning';
   code: string;
   message: string;
+}
+
+export interface Gstr1MappedSheetSummaryItem {
+  sheetName: string;
+  datasetKey: Gstr1DatasetKey;
+  displayName: string;
+  classification: Gstr1SheetClassification;
+  headerRow: number;
+  rowCount: number;
 }
 
 export interface Gstr1ConversionSummary {
@@ -454,6 +626,11 @@ export interface Gstr1ConversionSummary {
     hsn: number;
     docs: number;
   };
+  templateVersion?: string;
+  hsnMode?: Gstr1HsnMode;
+  mappedSheetRowCounts?: Gstr1MappedSheetSummaryItem[];
+  preservedSheetCount?: number;
+  clearedOnlySheetNames?: string[];
   totalTaxableValue: string;
   totalInvoiceValue: string;
   totalIgst: string;
@@ -475,6 +652,7 @@ export interface Gstr1ExportRecord {
   filename: string;
   storedFilePath: string;
   summary: Gstr1ConversionSummary;
+  mappingSnapshot?: Gstr1TemplateMappingConfig;
   generatedBy: string;
   createdAt: string;
 }

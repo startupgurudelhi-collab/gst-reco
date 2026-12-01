@@ -26,10 +26,25 @@ import {
   previewAndValidateGstr1,
 } from './src/server/gstr1Converter.ts';
 import {
+  discoverGstr1WorkbookSchema,
+  reInspectGstr1WorksheetAtRow,
+} from './src/server/gstr1OoxmlPatcher.ts';
+import {
+  cleanupStaleGstr1TempFiles,
+  collectOverriddenHeaderColumns,
+  deriveLegacyValidatedSheets,
+  generateGstr1CompatibilityReport,
   hasXlsxZipSignature,
+  inspectAndBuildDraftGstr1Template,
+  proposeColumnsForDataset,
+  readGstr1TemplateFile,
+  removeGstr1TemplateFileQuietly,
+  resolveTemplateMappingWithDraftRecovery,
+  sanitizeGstr1MappingConfigInput,
   saveGstr1TemplateFile,
-  validateGstr1TemplateBuffer,
+  validateGstr1TemplateMapping,
 } from './src/server/gstr1Template.ts';
+import { GSTR1_DATASET_REGISTRY } from './src/shared/gstr1DatasetRegistry.ts';
 import { processNotePdfBatchWithGemini } from './src/server/noteExtractor.ts';
 import {
   ChunkExtractionPartialError,
@@ -2389,20 +2404,30 @@ app.post(
         return;
       }
 
-      const validation = await validateGstr1TemplateBuffer(file.buffer, file.originalname);
-      if (!validation.valid) {
+      const dbBefore = await readDb();
+      const currentActive =
+        (dbBefore.gstr1Templates || []).find((t) => t.status === 'active') || null;
+
+      let inspection;
+      try {
+        inspection = await inspectAndBuildDraftGstr1Template(
+          file.buffer,
+          file.originalname,
+          currentActive
+        );
+      } catch (inspectErr) {
         res.status(400).json({
-          error: 'Uploaded workbook failed official GSTR-1 template validation.',
-          validationErrors: validation.errors,
-          allSheetNames: validation.allSheetNames,
+          error:
+            inspectErr instanceof Error
+              ? inspectErr.message
+              : 'Uploaded file could not be inspected as a valid .xlsx workbook.',
         });
         return;
       }
 
       const templateId = crypto.randomUUID();
       const versionLabel =
-        String(req.body?.version || '').trim() || validation.detectedVersion || 'V2.0';
-      const activateNow = String(req.body?.activate ?? 'true') !== 'false';
+        String(req.body?.version || '').trim() || inspection.detectedVersion || 'Custom Official';
 
       const { storedFilePath } = await saveGstr1TemplateFile({
         templateId,
@@ -2411,43 +2436,297 @@ app.post(
       });
 
       const now = new Date().toISOString();
+      // Safeguard: ALL uploaded templates are saved strictly as DRAFT.
+      // Existing active production template remains untouched until explicit validation & activation.
       const created: Gstr1TemplateRecord = {
         id: templateId,
         filename: file.originalname,
         version: versionLabel,
         storedFilePath,
         fileSizeBytes: file.buffer.length,
-        status: activateNow ? 'active' : 'inactive',
-        validatedSheets: validation.validatedSheets,
+        status: 'draft',
+        validatedSheets: inspection.validatedSheets,
         validationSummary: {
-          allSheetNames: validation.allSheetNames,
-          warnings: validation.warnings,
+          allSheetNames: inspection.allSheetNames,
+          warnings: inspection.validation.warnings,
         },
+        schemaVersion: 2,
+        structureFingerprint: inspection.discoveredSchema.structureFingerprint,
+        discoveredSchema: inspection.discoveredSchema,
+        mappingConfig: inspection.mappingConfig,
+        compatibilityReport: inspection.compatibilityReport,
+        ...(currentActive ? { comparedAgainstTemplateId: currentActive.id } : {}),
         uploadedBy: req.user!.id,
         uploadedAt: now,
-        ...(activateNow ? { activatedAt: now } : {}),
       };
 
-      await updateDb((state) => {
-        if (!Array.isArray(state.gstr1Templates)) state.gstr1Templates = [];
-        if (activateNow) {
-          for (const existing of state.gstr1Templates) {
-            if (existing.status === 'active') {
-              existing.status = 'inactive';
-              existing.deactivatedAt = now;
-            }
-          }
-        }
-        state.gstr1Templates.push(created);
-      });
+      try {
+        await updateDb((state) => {
+          if (!Array.isArray(state.gstr1Templates)) state.gstr1Templates = [];
+          state.gstr1Templates.push(created);
+        });
+      } catch (dbErr) {
+        await removeGstr1TemplateFileQuietly(storedFilePath);
+        throw dbErr;
+      }
 
       res.status(201).json({
         template: created,
-        warnings: validation.warnings,
+        discoveredSchema: inspection.discoveredSchema,
+        mappingConfig: inspection.mappingConfig,
+        compatibilityReport: inspection.compatibilityReport,
+        validation: inspection.validation,
+        warnings: inspection.validation.warnings,
       });
     } catch (err) {
       console.error('Upload GSTR-1 template error:', err);
-      res.status(500).json({ error: 'Failed to upload and validate GSTR-1 template.' });
+      res.status(500).json({ error: 'Failed to upload and inspect GSTR-1 template.' });
+    }
+  }
+);
+
+app.post(
+  '/api/admin/gstr1/templates/:templateId/re-inspect-sheet',
+  requireAuth,
+  requireAdmin,
+  async (req: AuthRequest, res) => {
+    try {
+      const templateId = String(req.params.templateId || '').trim();
+      const sheetName = typeof req.body?.sheetName === 'string' ? req.body.sheetName : '';
+      const headerRow = Number(req.body?.headerRow);
+      const datasetKeyRaw =
+        typeof req.body?.datasetKey === 'string' ? req.body.datasetKey.trim() : '';
+
+      if (!sheetName) {
+        res.status(400).json({ error: 'sheetName is required.' });
+        return;
+      }
+      if (!Number.isInteger(headerRow) || headerRow < 1 || headerRow > 50) {
+        res.status(400).json({ error: 'headerRow must be an integer between 1 and 50.' });
+        return;
+      }
+
+      const db = await readDb();
+      const tpl = (db.gstr1Templates || []).find((t) => t.id === templateId);
+      if (!tpl) {
+        res.status(404).json({ error: 'GSTR-1 template version not found.' });
+        return;
+      }
+
+      const buffer = await readGstr1TemplateFile(
+        tpl.storedFilePath,
+        `${tpl.filename} (${tpl.version})`
+      );
+      const inspected = await reInspectGstr1WorksheetAtRow(buffer, sheetName, headerRow);
+      const suggestedColumnMappings =
+        datasetKeyRaw && datasetKeyRaw in GSTR1_DATASET_REGISTRY
+          ? proposeColumnsForDataset(
+              inspected.columns,
+              datasetKeyRaw as keyof typeof GSTR1_DATASET_REGISTRY
+            )
+          : undefined;
+
+      res.json({
+        ...inspected,
+        ...(suggestedColumnMappings ? { suggestedColumnMappings } : {}),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to re-inspect worksheet.';
+      res.status(400).json({ error: msg });
+    }
+  }
+);
+
+app.post(
+  '/api/admin/gstr1/templates/:templateId/validate-mapping',
+  requireAuth,
+  requireAdmin,
+  async (req: AuthRequest, res) => {
+    try {
+      const templateId = String(req.params.templateId || '').trim();
+      const db = await readDb();
+      const tpl = (db.gstr1Templates || []).find((t) => t.id === templateId);
+      if (!tpl) {
+        res.status(404).json({ error: 'GSTR-1 template version not found.' });
+        return;
+      }
+
+      let discovered = tpl.discoveredSchema;
+      if (!discovered) {
+        let buffer: Buffer;
+        try {
+          buffer = await readGstr1TemplateFile(
+            tpl.storedFilePath,
+            `${tpl.filename} (${tpl.version})`
+          );
+        } catch (fileErr) {
+          res.status(400).json({
+            error:
+              fileErr instanceof Error
+                ? fileErr.message
+                : 'Stored template binary is missing and cannot be inspected.',
+          });
+          return;
+        }
+        discovered = await discoverGstr1WorkbookSchema(buffer, tpl.filename);
+      }
+
+      let mappingConfig;
+      try {
+        mappingConfig = req.body?.mappingConfig
+          ? sanitizeGstr1MappingConfigInput(req.body.mappingConfig, discovered)
+          : resolveTemplateMappingWithDraftRecovery(tpl, discovered);
+      } catch (sanErr) {
+        res.status(400).json({
+          error: sanErr instanceof Error ? sanErr.message : 'Invalid mapping configuration.',
+        });
+        return;
+      }
+
+      const liveColumns = await collectOverriddenHeaderColumns(
+        tpl.storedFilePath,
+        `${tpl.filename} (${tpl.version})`,
+        discovered,
+        mappingConfig
+      );
+      const validation = validateGstr1TemplateMapping(discovered, mappingConfig, liveColumns);
+      const compareBaseline =
+        (tpl.comparedAgainstTemplateId
+          ? (db.gstr1Templates || []).find((t) => t.id === tpl.comparedAgainstTemplateId)
+          : null) ||
+        (tpl.status !== 'active'
+          ? (db.gstr1Templates || []).find((t) => t.status === 'active')
+          : null) ||
+        null;
+      const compatibilityReport = generateGstr1CompatibilityReport(
+        discovered,
+        mappingConfig,
+        compareBaseline && compareBaseline.id !== tpl.id ? compareBaseline : null,
+        validation
+      );
+
+      res.json({ validation, compatibilityReport });
+    } catch (err) {
+      console.error('Validate GSTR-1 template mapping error:', err);
+      res.status(500).json({ error: 'Failed to validate GSTR-1 template mapping.' });
+    }
+  }
+);
+
+app.put(
+  '/api/admin/gstr1/templates/:templateId/mapping',
+  requireAuth,
+  requireAdmin,
+  async (req: AuthRequest, res) => {
+    try {
+      const templateId = String(req.params.templateId || '').trim();
+      const db = await readDb();
+      const tpl = (db.gstr1Templates || []).find((t) => t.id === templateId);
+      if (!tpl) {
+        res.status(404).json({ error: 'GSTR-1 template version not found.' });
+        return;
+      }
+
+      let discovered = tpl.discoveredSchema;
+      if (!discovered) {
+        let buffer: Buffer;
+        try {
+          buffer = await readGstr1TemplateFile(
+            tpl.storedFilePath,
+            `${tpl.filename} (${tpl.version})`
+          );
+        } catch (fileErr) {
+          res.status(400).json({
+            error:
+              fileErr instanceof Error
+                ? fileErr.message
+                : 'Stored template binary is missing and cannot be inspected.',
+          });
+          return;
+        }
+        discovered = await discoverGstr1WorkbookSchema(buffer, tpl.filename);
+      }
+
+      let sanitizedMapping;
+      try {
+        sanitizedMapping = sanitizeGstr1MappingConfigInput(req.body?.mappingConfig, discovered);
+      } catch (sanErr) {
+        res.status(400).json({
+          error: sanErr instanceof Error ? sanErr.message : 'Invalid mapping configuration.',
+        });
+        return;
+      }
+
+      const liveColumns = await collectOverriddenHeaderColumns(
+        tpl.storedFilePath,
+        `${tpl.filename} (${tpl.version})`,
+        discovered,
+        sanitizedMapping
+      );
+      const validation = validateGstr1TemplateMapping(discovered, sanitizedMapping, liveColumns);
+
+      if (tpl.status === 'active' && !validation.valid) {
+        res.status(400).json({
+          error:
+            'Cannot save an invalid mapping onto the currently Active template. Fix all blockers first.',
+          validationErrors: validation.errors,
+          validation,
+        });
+        return;
+      }
+
+      const compareBaseline =
+        (tpl.comparedAgainstTemplateId
+          ? (db.gstr1Templates || []).find((t) => t.id === tpl.comparedAgainstTemplateId)
+          : null) ||
+        (tpl.status !== 'active'
+          ? (db.gstr1Templates || []).find((t) => t.status === 'active')
+          : null) ||
+        null;
+      const compatibilityReport = generateGstr1CompatibilityReport(
+        discovered,
+        sanitizedMapping,
+        compareBaseline && compareBaseline.id !== tpl.id ? compareBaseline : null,
+        validation
+      );
+      const updatedValidatedSheets = deriveLegacyValidatedSheets(
+        discovered,
+        sanitizedMapping,
+        liveColumns
+      );
+      const now = new Date().toISOString();
+
+      const updated = await updateDb((state) => {
+        const target = (state.gstr1Templates || []).find((t) => t.id === templateId);
+        if (!target) return null;
+        target.schemaVersion = 2;
+        target.structureFingerprint = discovered!.structureFingerprint;
+        target.discoveredSchema = discovered;
+        target.mappingConfig = sanitizedMapping;
+        target.compatibilityReport = compatibilityReport;
+        target.validatedSheets = updatedValidatedSheets;
+        target.validationSummary = {
+          allSheetNames: discovered!.sheets.map((s) => s.sheetName),
+          warnings: validation.warnings,
+        };
+        target.mappingUpdatedBy = req.user!.id;
+        target.mappingUpdatedAt = now;
+        return target;
+      });
+
+      if (!updated) {
+        res.status(404).json({ error: 'GSTR-1 template version not found.' });
+        return;
+      }
+
+      res.json({
+        template: updated,
+        validation,
+        compatibilityReport,
+      });
+    } catch (err) {
+      console.error('Update GSTR-1 template mapping error:', err);
+      res.status(500).json({ error: 'Failed to save GSTR-1 template mapping.' });
     }
   }
 );
@@ -2459,29 +2738,99 @@ app.post(
   async (req: AuthRequest, res) => {
     try {
       const templateId = String(req.params.templateId || '').trim();
+      const dbBefore = await readDb();
+      const targetBefore = (dbBefore.gstr1Templates || []).find((t) => t.id === templateId);
+      if (!targetBefore) {
+        res.status(404).json({ error: 'GSTR-1 template version not found.' });
+        return;
+      }
+
+      // Verify stored original workbook binary exists & run full server-side mapping validation before activating
+      let buffer: Buffer;
+      try {
+        buffer = await readGstr1TemplateFile(
+          targetBefore.storedFilePath,
+          `${targetBefore.filename} (${targetBefore.version})`
+        );
+      } catch (fileErr) {
+        res.status(400).json({
+          error:
+            fileErr instanceof Error
+              ? fileErr.message
+              : 'Stored template binary is missing and cannot be activated.',
+        });
+        return;
+      }
+
+      const discovered =
+        targetBefore.discoveredSchema ??
+        (await discoverGstr1WorkbookSchema(buffer, targetBefore.filename));
+      const mappingConfig = resolveTemplateMappingWithDraftRecovery(targetBefore, discovered);
+      const liveColumns = await collectOverriddenHeaderColumns(
+        targetBefore.storedFilePath,
+        `${targetBefore.filename} (${targetBefore.version})`,
+        discovered,
+        mappingConfig
+      );
+      const validation = validateGstr1TemplateMapping(discovered, mappingConfig, liveColumns);
+
+      if (!validation.valid) {
+        res.status(400).json({
+          error:
+            'Template mapping validation failed. Resolve all blockers and acknowledge unmapped worksheets before activating.',
+          validationErrors: validation.errors,
+          validation,
+        });
+        return;
+      }
+
+      const updatedValidatedSheets = deriveLegacyValidatedSheets(
+        discovered,
+        mappingConfig,
+        liveColumns
+      );
       const now = new Date().toISOString();
 
-      const activated = await updateDb((state) => {
+      const activationResult = await updateDb((state) => {
         const target = (state.gstr1Templates || []).find((t) => t.id === templateId);
-        if (!target) return null;
+        if (!target) return { outcome: 'not_found' as const };
+        if ((target.mappingUpdatedAt || '') !== (targetBefore.mappingUpdatedAt || '')) {
+          return { outcome: 'conflict' as const };
+        }
         for (const t of state.gstr1Templates) {
           if (t.id === templateId) {
             t.status = 'active';
             t.activatedAt = now;
             delete t.deactivatedAt;
+            t.schemaVersion = 2;
+            t.structureFingerprint = discovered.structureFingerprint;
+            t.discoveredSchema = discovered;
+            t.mappingConfig = mappingConfig;
+            t.validatedSheets = updatedValidatedSheets;
+            t.validationSummary = {
+              allSheetNames: discovered.sheets.map((s) => s.sheetName),
+              warnings: validation.warnings,
+            };
           } else if (t.status === 'active') {
             t.status = 'inactive';
             t.deactivatedAt = now;
           }
         }
-        return target;
+        return { outcome: 'activated' as const, template: target };
       });
 
-      if (!activated) {
+      if (activationResult.outcome === 'not_found') {
         res.status(404).json({ error: 'GSTR-1 template version not found.' });
         return;
       }
-      res.json({ template: activated });
+      if (activationResult.outcome === 'conflict') {
+        res.status(409).json({
+          error:
+            'Template mapping was modified concurrently during activation. Reload and re-validate before activating.',
+        });
+        return;
+      }
+      res.json({ template: activationResult.template, validation });
     } catch (err) {
       console.error('Activate GSTR-1 template error:', err);
       res.status(500).json({ error: 'Failed to activate GSTR-1 template.' });
@@ -2531,6 +2880,14 @@ app.get(
         return;
       }
       const fullPath = resolveSafeStoragePath(TEMPLATES_DIR, tpl.storedFilePath);
+      try {
+        await fs.access(fullPath);
+      } catch {
+        res.status(404).json({
+          error: `Stored binary for GSTR-1 template "${tpl.filename}" (${tpl.version}) is missing from server storage.`,
+        });
+        return;
+      }
       res.setHeader(
         'Content-Type',
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -2653,16 +3010,17 @@ app.post('/api/clients/:clientId/gstr1/export', requireAuth, async (req: AuthReq
     const rpLabel = returnPeriod || salesInvoices[0]?.returnPeriod || notes[0]?.returnPeriod || client.defaultReturnPeriod;
     const tolerance = Number(db.settings.defaultRoundOffTolerance || 1.0);
 
-    const { exportId, filename, storedFilePath, prepared } = await generateAndSaveGstr1Excel({
-      client,
-      financialYear: fyLabel,
-      returnPeriod: rpLabel,
-      salesInvoices,
-      creditDebitNotes: notes,
-      activeTemplate,
-      rules: db.settings.gstr1Rules || DEFAULT_GSTR1_RULES,
-      roundOffTolerance: tolerance,
-    });
+    const { exportId, filename, storedFilePath, prepared, mappingSnapshot } =
+      await generateAndSaveGstr1Excel({
+        client,
+        financialYear: fyLabel,
+        returnPeriod: rpLabel,
+        salesInvoices,
+        creditDebitNotes: notes,
+        activeTemplate,
+        rules: db.settings.gstr1Rules || DEFAULT_GSTR1_RULES,
+        roundOffTolerance: tolerance,
+      });
 
     const record: Gstr1ExportRecord = {
       id: exportId,
@@ -2674,14 +3032,24 @@ app.post('/api/clients/:clientId/gstr1/export', requireAuth, async (req: AuthReq
       filename,
       storedFilePath,
       summary: prepared.summary,
+      mappingSnapshot,
       generatedBy: req.user!.id,
       createdAt: new Date().toISOString(),
     };
 
-    await updateDb((state) => {
-      if (!Array.isArray(state.gstr1Exports)) state.gstr1Exports = [];
-      state.gstr1Exports.push(record);
-    });
+    try {
+      await updateDb((state) => {
+        if (!Array.isArray(state.gstr1Exports)) state.gstr1Exports = [];
+        state.gstr1Exports.push(record);
+      });
+    } catch (dbErr) {
+      try {
+        await fs.unlink(resolveSafeStoragePath(EXPORTS_DIR, storedFilePath));
+      } catch {
+        // Best-effort cleanup of orphaned export file
+      }
+      throw dbErr;
+    }
 
     res.status(201).json({ exportRecord: record });
   } catch (err) {
@@ -2708,6 +3076,14 @@ app.get(
         return;
       }
       const fullPath = resolveSafeStoragePath(EXPORTS_DIR, exp.storedFilePath);
+      try {
+        await fs.access(fullPath);
+      } catch {
+        res.status(404).json({
+          error: `Stored GSTR-1 export workbook "${exp.filename}" is missing from server storage.`,
+        });
+        return;
+      }
       res.setHeader(
         'Content-Type',
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -3163,6 +3539,7 @@ export function createGracefulShutdownController(options: GracefulShutdownOption
 
 async function startServer() {
   await initializeStorage();
+  await cleanupStaleGstr1TempFiles().catch(() => {});
   await syncEnvSuperAdminIfConfigured();
 
   if (process.env.NODE_ENV !== 'production') {

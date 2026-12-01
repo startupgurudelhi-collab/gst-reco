@@ -1,18 +1,35 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Download,
   FileSpreadsheet,
+  GitCompare,
   Power,
+  RotateCcw,
   ShieldCheck,
+  SlidersHorizontal,
   Upload,
 } from 'lucide-react';
 import { ApiError, apiFetch, apiFetchBlob, triggerBlobDownload } from '../lib/api.ts';
-import type { Gstr1ClassificationRules, Gstr1TemplateRecord } from '../shared/types.ts';
+import type {
+  Gstr1ClassificationRules,
+  Gstr1CompatibilityReport,
+  Gstr1HsnMode,
+  Gstr1MappingValidationResult,
+  Gstr1TemplateRecord,
+} from '../shared/types.ts';
+import { Gstr1TemplateMappingModal } from './Gstr1TemplateMappingModal.tsx';
 
 interface Gstr1TemplateManagerViewProps {
   token: string;
+}
+
+function formatHsnBadge(mode?: Gstr1HsnMode): string {
+  if (mode === 'split') return 'Split HSN (B2B + B2C)';
+  if (mode === 'single') return 'Single HSN';
+  return 'Legacy / Unmapped HSN';
 }
 
 export function Gstr1TemplateManagerView({ token }: Gstr1TemplateManagerViewProps) {
@@ -21,11 +38,12 @@ export function Gstr1TemplateManagerView({ token }: Gstr1TemplateManagerViewProp
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmRollbackId, setConfirmRollbackId] = useState<string | null>(null);
+  const [inspectingTemplate, setInspectingTemplate] = useState<Gstr1TemplateRecord | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [versionInput, setVersionInput] = useState('V2.0');
-  const [activateOnUpload, setActivateOnUpload] = useState(true);
+  const [versionInput, setVersionInput] = useState('');
 
   const [error, setError] = useState('');
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
@@ -62,11 +80,14 @@ export function Gstr1TemplateManagerView({ token }: Gstr1TemplateManagerViewProp
     try {
       const form = new FormData();
       form.append('file', selectedFile);
-      form.append('version', versionInput.trim() || 'V2.0');
-      form.append('activate', activateOnUpload ? 'true' : 'false');
+      if (versionInput.trim()) {
+        form.append('version', versionInput.trim());
+      }
 
       const res = await apiFetch<{
         template: Gstr1TemplateRecord;
+        compatibilityReport?: Gstr1CompatibilityReport;
+        validation?: Gstr1MappingValidationResult;
         warnings?: string[];
       }>('/api/admin/gstr1/templates/upload', token, {
         method: 'POST',
@@ -74,15 +95,25 @@ export function Gstr1TemplateManagerView({ token }: Gstr1TemplateManagerViewProp
       });
 
       setSelectedFile(null);
+      setVersionInput('');
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
       }
-      const warnText =
-        res.warnings && res.warnings.length > 0 ? ` Warnings: ${res.warnings.join(' ')}` : '';
+
+      const sheetCount =
+        res.template.discoveredSchema?.sheetCount ??
+        res.template.validationSummary.allSheetNames.length;
+      const blockersCount = res.validation?.errors.length ?? 0;
+
       setNotice(
-        `Uploaded and validated official template "${res.template.filename}" (${res.template.version})${res.template.status === 'active' ? ' and set as Active' : ''}.${warnText}`
+        `Uploaded "${res.template.filename}" (${res.template.version}) as DRAFT (${sheetCount} worksheets discovered). Existing active template remains unchanged.${
+          blockersCount > 0
+            ? ` ${blockersCount} blocker(s) require mapping review before activation.`
+            : ' Inspect the compatibility report and mapping, then explicitly activate when ready.'
+        }`
       );
       await loadTemplates();
+      setInspectingTemplate(res.template);
     } catch (err) {
       if (err instanceof ApiError && err.validationErrors && err.validationErrors.length > 0) {
         setError(err.message);
@@ -95,20 +126,30 @@ export function Gstr1TemplateManagerView({ token }: Gstr1TemplateManagerViewProp
     }
   }
 
-  async function handleActivate(tpl: Gstr1TemplateRecord) {
+  async function handleActivate(tpl: Gstr1TemplateRecord, isRollback = false) {
     setBusyId(tpl.id);
+    setConfirmRollbackId(null);
     setError('');
+    setValidationErrors([]);
     setNotice('');
     try {
       await apiFetch(`/api/admin/gstr1/templates/${tpl.id}/activate`, token, {
         method: 'POST',
       });
       setNotice(
-        `Template "${tpl.filename}" (${tpl.version}) is now Active. Previously generated client GSTR-1 files remain preserved.`
+        isRollback
+          ? `Rolled back Active GSTR-1 template to "${tpl.filename}" (${tpl.version}). Previously generated client exports remain preserved.`
+          : `Template "${tpl.filename}" (${tpl.version}) passed mapping validation and is now Active. Previously generated client GSTR-1 files remain preserved.`
       );
       await loadTemplates();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to activate template.');
+      if (err instanceof ApiError && err.validationErrors && err.validationErrors.length > 0) {
+        setError(err.message);
+        setValidationErrors(err.validationErrors);
+        setInspectingTemplate(tpl);
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to activate template.');
+      }
     } finally {
       setBusyId(null);
     }
@@ -117,6 +158,7 @@ export function Gstr1TemplateManagerView({ token }: Gstr1TemplateManagerViewProp
   async function handleDeactivate(tpl: Gstr1TemplateRecord) {
     setBusyId(tpl.id);
     setError('');
+    setValidationErrors([]);
     setNotice('');
     try {
       await apiFetch(`/api/admin/gstr1/templates/${tpl.id}/deactivate`, token, {
@@ -144,6 +186,7 @@ export function Gstr1TemplateManagerView({ token }: Gstr1TemplateManagerViewProp
   }
 
   const activeTemplate = templates.find((t) => t.status === 'active') || null;
+  const draftCount = templates.filter((t) => t.status === 'draft').length;
 
   return (
     <div className="space-y-6">
@@ -152,9 +195,10 @@ export function Gstr1TemplateManagerView({ token }: Gstr1TemplateManagerViewProp
           Official GSTR-1 Template Management
         </h1>
         <p className="text-sm text-slate-600 mt-0.5">
-          Master Admin control panel for uploading, validating, and versioning the official GSTN
-          GSTR-1 Excel Workbook Template (.xlsx). All client GSTR-1 exports copy the active
-          template verbatim while preserving its headers, formulas, and formatting.
+          Master Admin control panel for uploading, dynamically inspecting, mapping, and versioning
+          official GSTN GSTR-1 Excel workbooks (.xlsx). New uploads are always staged as{' '}
+          <strong>Draft</strong> so the active production version stays protected until explicit
+          validation and activation.
         </p>
       </div>
 
@@ -172,27 +216,59 @@ export function Gstr1TemplateManagerView({ token }: Gstr1TemplateManagerViewProp
           ) : (
             <AlertCircle className="h-5 w-5 text-amber-700 mt-0.5 shrink-0" />
           )}
-          <div className="text-xs space-y-0.5">
-            <div className="font-semibold text-sm text-[#0F2544]">
-              {activeTemplate
-                ? `Active Template: ${activeTemplate.filename} (${activeTemplate.version})`
-                : 'No Active GSTR-1 Template Configured'}
+          <div className="text-xs space-y-1">
+            <div className="font-semibold text-sm text-[#0F2544] flex flex-wrap items-center gap-2">
+              <span>
+                {activeTemplate
+                  ? `Active Template: ${activeTemplate.filename} (${activeTemplate.version})`
+                  : 'No Active GSTR-1 Template Configured'}
+              </span>
+              {activeTemplate?.mappingConfig && (
+                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 text-[11px] font-medium">
+                  {formatHsnBadge(activeTemplate.mappingConfig.hsnMode)}
+                </span>
+              )}
+              {draftCount > 0 && (
+                <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[11px] font-medium">
+                  {draftCount} Draft{draftCount === 1 ? '' : 's'} Pending Review
+                </span>
+              )}
             </div>
             <div className="text-slate-600">
               {activeTemplate
-                ? `Validated ${activeTemplate.validatedSheets.length} required worksheets (${activeTemplate.validatedSheets.map((s) => s.sheetName).join(', ')}) · Uploaded ${new Date(activeTemplate.uploadedAt).toLocaleString()}`
-                : 'Upload and activate the official GSTR1_Excel_Workbook_Template_V2.0.xlsx before staff can generate GSTR-1 workbooks.'}
+                ? `${
+                    activeTemplate.discoveredSchema?.sheetCount ??
+                    activeTemplate.validationSummary.allSheetNames.length
+                  } total worksheets · ${
+                    activeTemplate.mappingConfig
+                      ? activeTemplate.mappingConfig.sheets.filter(
+                          (s) => s.datasetKey && s.sampleRowPolicy === 'clear_and_populate'
+                        ).length
+                      : activeTemplate.validatedSheets.length
+                  } mapped dataset(s) · Activated ${new Date(
+                    activeTemplate.activatedAt || activeTemplate.uploadedAt
+                  ).toLocaleString()}`
+                : 'Upload an official GSTN .xlsx template as Draft, review its worksheet/column mapping, and explicitly activate it before staff generate GSTR-1 workbooks.'}
             </div>
           </div>
         </div>
         {activeTemplate && (
-          <button
-            type="button"
-            onClick={() => handleDownload(activeTemplate)}
-            className="inline-flex items-center gap-1.5 rounded border border-emerald-300 bg-white px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-50 cursor-pointer whitespace-nowrap"
-          >
-            <Download className="h-3.5 w-3.5" /> Download Active .xlsx
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setInspectingTemplate(activeTemplate)}
+              className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-[#0F2544] hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" /> Inspect Mapping
+            </button>
+            <button
+              type="button"
+              onClick={() => handleDownload(activeTemplate)}
+              className="inline-flex items-center gap-1.5 rounded border border-emerald-300 bg-white px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-50 cursor-pointer whitespace-nowrap"
+            >
+              <Download className="h-3.5 w-3.5" /> Download Active .xlsx
+            </button>
+          </div>
         )}
       </div>
 
@@ -219,22 +295,20 @@ export function Gstr1TemplateManagerView({ token }: Gstr1TemplateManagerViewProp
         </div>
       )}
 
-      {/* Upload Official Template Form */}
+      {/* Upload Official Template Form (Always Stages as Draft) */}
       <div className="rounded border border-slate-200 bg-white p-5">
         <h2 className="font-display text-base font-semibold text-[#0F2544] mb-1">
-          Upload Official GSTR-1 Workbook Template (.xlsx)
+          Upload Official GSTR-1 Workbook Template as Draft (.xlsx)
         </h2>
         <p className="text-xs text-slate-500 mb-4">
-          The server strictly validates presence of required GSTN worksheets (
-          <code className="font-mono">b2b,sez,de</code>, <code className="font-mono">b2cl</code>,{' '}
-          <code className="font-mono">b2cs</code>, <code className="font-mono">cdnr</code>,{' '}
-          <code className="font-mono">cdnur</code>, <code className="font-mono">hsn</code>,{' '}
-          <code className="font-mono">docs</code>) and their mandatory headers before saving to
-          persistent storage.
+          Dynamically discovers all worksheets, header rows, columns, formulas, merged cells, and
+          OOXML dropdown validations without assuming a fixed sheet count. Generates a compatibility
+          report against the active version and stages the workbook as <strong>Draft</strong> for
+          Master Admin mapping review.
         </p>
 
         <form onSubmit={handleUpload} className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-          <div className="md:col-span-5">
+          <div className="md:col-span-6">
             <label className="block text-xs font-medium text-slate-600 mb-1">
               Official GSTN Excel Template (.xlsx)
             </label>
@@ -247,32 +321,23 @@ export function Gstr1TemplateManagerView({ token }: Gstr1TemplateManagerViewProp
                 setSelectedFile(f);
                 if (f) {
                   const m = f.name.match(/v(\d+(?:\.\d+)*)/i);
-                  if (m) setVersionInput(`V${m[1]}`);
+                  setVersionInput(m ? `V${m[1]}` : '');
                 }
               }}
               className="w-full rounded border border-slate-300 px-3 py-1.5 text-sm file:mr-3 file:rounded file:border-0 file:bg-slate-100 file:px-3 file:py-1 file:text-xs file:font-medium file:text-slate-700"
             />
           </div>
-          <div className="md:col-span-2">
-            <label className="block text-xs font-medium text-slate-600 mb-1">Version Label</label>
+          <div className="md:col-span-3">
+            <label className="block text-xs font-medium text-slate-600 mb-1">
+              Version Label (auto-detected if blank)
+            </label>
             <input
               type="text"
               value={versionInput}
               onChange={(e) => setVersionInput(e.target.value)}
-              placeholder="V2.0"
+              placeholder="e.g. V2.0 or V2.2"
               className="w-full rounded border border-slate-300 px-3 py-2 text-sm font-mono"
             />
-          </div>
-          <div className="md:col-span-2 flex items-center pb-2">
-            <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={activateOnUpload}
-                onChange={(e) => setActivateOnUpload(e.target.checked)}
-                className="rounded border-slate-300"
-              />
-              Activate immediately
-            </label>
           </div>
           <div className="md:col-span-3">
             <button
@@ -281,20 +346,20 @@ export function Gstr1TemplateManagerView({ token }: Gstr1TemplateManagerViewProp
               className="w-full inline-flex items-center justify-center gap-2 rounded bg-[#EA580C] hover:bg-[#C2410C] disabled:opacity-50 text-white text-sm font-medium px-4 py-2 cursor-pointer"
             >
               <Upload className="h-4 w-4" />
-              {uploading ? 'Validating & Saving...' : 'Upload Official Template'}
+              {uploading ? 'Inspecting Workbook...' : 'Upload & Inspect Draft'}
             </button>
           </div>
         </form>
       </div>
 
-      {/* Template Version History */}
+      {/* Template Version History & Rollback */}
       <div className="rounded border border-slate-200 bg-white overflow-x-auto">
-        <div className="px-5 py-3 border-b border-slate-200 flex items-center justify-between">
+        <div className="px-5 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
           <h2 className="font-display text-sm font-semibold text-[#0F2544]">
-            Stored Template Versions ({templates.length})
+            Template Version History &amp; Rollback ({templates.length})
           </h2>
           <span className="text-xs text-slate-500">
-            Switching templates never overwrites historical client GSTR-1 exports
+            Original template binaries and historical client GSTR-1 exports are preserved permanently
           </span>
         </div>
 
@@ -309,74 +374,191 @@ export function Gstr1TemplateManagerView({ token }: Gstr1TemplateManagerViewProp
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
-                <th className="py-2.5 px-4">Filename</th>
+                <th className="py-2.5 px-4">Filename &amp; Structure</th>
                 <th className="py-2.5 px-4">Version</th>
-                <th className="py-2.5 px-4">Uploaded</th>
-                <th className="py-2.5 px-4">Validated Sheets</th>
+                <th className="py-2.5 px-4">Mapping &amp; HSN Mode</th>
+                <th className="py-2.5 px-4">Compatibility</th>
                 <th className="py-2.5 px-4">Status</th>
                 <th className="py-2.5 px-4 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {templates.map((tpl) => (
-                <tr key={tpl.id} className="hover:bg-slate-50">
-                  <td className="py-3 px-4 font-mono font-medium text-slate-900">
-                    {tpl.filename}
-                    <div className="text-[11px] font-sans text-slate-500">
-                      {(tpl.fileSizeBytes / 1024).toFixed(1)} KB ·{' '}
-                      {tpl.validationSummary.allSheetNames.length} total worksheets
-                    </div>
-                  </td>
-                  <td className="py-3 px-4 font-mono font-semibold text-[#0F2544]">
-                    {tpl.version}
-                  </td>
-                  <td className="py-3 px-4 font-mono text-slate-600">
-                    {new Date(tpl.uploadedAt).toLocaleString()}
-                  </td>
-                  <td className="py-3 px-4 text-slate-600 font-mono">
-                    {tpl.validatedSheets.map((s) => s.sheetName).join(', ')}
-                  </td>
-                  <td className="py-3 px-4">
-                    <span
-                      className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold ${
-                        tpl.status === 'active'
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : 'bg-slate-100 text-slate-600'
-                      }`}
-                    >
-                      {tpl.status === 'active' ? 'Active' : 'Inactive'}
-                    </span>
-                  </td>
-                  <td className="py-3 px-4 text-right space-x-2 whitespace-nowrap">
-                    {tpl.status === 'active' ? (
-                      <button
-                        type="button"
-                        disabled={busyId === tpl.id}
-                        onClick={() => handleDeactivate(tpl)}
-                        className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
+              {templates.map((tpl) => {
+                const totalSheets =
+                  tpl.discoveredSchema?.sheetCount ?? tpl.validationSummary.allSheetNames.length;
+                const mappedDatasetsCount = tpl.mappingConfig
+                  ? tpl.mappingConfig.sheets.filter(
+                      (s) => s.datasetKey && s.sampleRowPolicy === 'clear_and_populate'
+                    ).length
+                  : tpl.validatedSheets.length;
+                const unackCount = tpl.mappingConfig
+                  ? tpl.mappingConfig.sheets.filter(
+                      (s) => s.classification === 'unmapped_new' && !s.acknowledgedByAdmin
+                    ).length
+                  : 0;
+                const compat = tpl.compatibilityReport;
+
+                return (
+                  <tr key={tpl.id} className="hover:bg-slate-50 align-top">
+                    <td className="py-3 px-4 font-mono font-medium text-slate-900">
+                      <div>{tpl.filename}</div>
+                      <div className="text-[11px] font-sans text-slate-500 mt-0.5">
+                        {(tpl.fileSizeBytes / 1024).toFixed(1)} KB · {totalSheets} worksheets ·
+                        Uploaded {new Date(tpl.uploadedAt).toLocaleString()}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 font-mono font-semibold text-[#0F2544]">
+                      {tpl.version}
+                      {tpl.activatedAt && (
+                        <div className="text-[10px] font-sans font-normal text-slate-500 mt-0.5">
+                          Activated {new Date(tpl.activatedAt).toLocaleDateString()}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 text-slate-700 space-y-1">
+                      <div className="font-medium">
+                        {formatHsnBadge(tpl.mappingConfig?.hsnMode)}
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {mappedDatasetsCount} mapped dataset(s)
+                        {unackCount > 0 && (
+                          <span className="ml-1.5 text-amber-700 font-medium">
+                            · {unackCount} unacknowledged
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4">
+                      {compat ? (
+                        <div className="space-y-1">
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold ${
+                              compat.readiness === 'blocked'
+                                ? 'bg-red-100 text-red-800'
+                                : compat.readiness === 'needs_review'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : 'bg-emerald-100 text-emerald-800'
+                            }`}
+                          >
+                            {compat.readiness === 'blocked' ? (
+                              <AlertCircle className="h-3 w-3" />
+                            ) : compat.readiness === 'needs_review' ? (
+                              <AlertTriangle className="h-3 w-3" />
+                            ) : (
+                              <CheckCircle2 className="h-3 w-3" />
+                            )}
+                            {compat.readiness === 'blocked'
+                              ? `${compat.blockers.length} Blocker(s)`
+                              : compat.readiness === 'needs_review'
+                                ? 'Review Changes'
+                                : 'Ready'}
+                          </span>
+                          <div className="text-[11px] text-slate-500">
+                            {compat.comparedAgainstVersion
+                              ? `vs ${compat.comparedAgainstVersion}: +${compat.addedSheets.length} / -${compat.removedSheets.length} / ⇄${compat.renamedOrSplitSheets.length}`
+                              : 'Baseline inspection'}
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="text-[11px] text-slate-400">Legacy V1 record</span>
+                      )}
+                    </td>
+                    <td className="py-3 px-4">
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold ${
+                          tpl.status === 'active'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : tpl.status === 'draft'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-slate-100 text-slate-600'
+                        }`}
                       >
-                        <Power className="h-3 w-3" /> Deactivate
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={busyId === tpl.id}
-                        onClick={() => handleActivate(tpl)}
-                        className="inline-flex items-center gap-1 rounded bg-[#0F2544] hover:bg-[#1a3a68] px-2.5 py-1 text-xs font-medium text-white disabled:opacity-50 cursor-pointer"
-                      >
-                        <CheckCircle2 className="h-3 w-3" /> Activate
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => handleDownload(tpl)}
-                      className="inline-flex items-center gap-1 text-[#EA580C] font-medium hover:underline cursor-pointer"
-                    >
-                      <Download className="h-3.5 w-3.5" /> .xlsx
-                    </button>
-                  </td>
-                </tr>
-              ))}
+                        {tpl.status === 'active'
+                          ? 'Active'
+                          : tpl.status === 'draft'
+                            ? 'Draft'
+                            : 'Inactive'}
+                      </span>
+                    </td>
+                    <td className="py-3 px-4 text-right whitespace-nowrap">
+                      <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setInspectingTemplate(tpl)}
+                          className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-[#0F2544] hover:bg-slate-100 cursor-pointer"
+                        >
+                          {tpl.status === 'draft' ? (
+                            <>
+                              <GitCompare className="h-3 w-3 text-[#EA580C]" /> Review &amp; Map
+                            </>
+                          ) : (
+                            <>
+                              <SlidersHorizontal className="h-3 w-3" /> Inspect
+                            </>
+                          )}
+                        </button>
+
+                        {tpl.status === 'active' ? (
+                          <button
+                            type="button"
+                            disabled={busyId === tpl.id}
+                            onClick={() => handleDeactivate(tpl)}
+                            className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
+                          >
+                            <Power className="h-3 w-3" /> Deactivate
+                          </button>
+                        ) : tpl.status === 'inactive' ? (
+                          confirmRollbackId === tpl.id ? (
+                            <span className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={busyId === tpl.id}
+                                onClick={() => handleActivate(tpl, true)}
+                                className="inline-flex items-center gap-1 rounded bg-[#EA580C] hover:bg-[#C2410C] px-2.5 py-1 text-xs font-semibold text-white disabled:opacity-50 cursor-pointer"
+                              >
+                                Confirm Rollback
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmRollbackId(null)}
+                                className="rounded border border-slate-300 px-2 py-1 text-xs text-slate-600 hover:bg-slate-100 cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busyId === tpl.id}
+                              onClick={() => setConfirmRollbackId(tpl.id)}
+                              className="inline-flex items-center gap-1 rounded bg-[#0F2544] hover:bg-[#1a3a68] px-2.5 py-1 text-xs font-medium text-white disabled:opacity-50 cursor-pointer"
+                            >
+                              <RotateCcw className="h-3 w-3" /> Rollback
+                            </button>
+                          )
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busyId === tpl.id}
+                            onClick={() => handleActivate(tpl, false)}
+                            className="inline-flex items-center gap-1 rounded bg-[#0F2544] hover:bg-[#1a3a68] px-2.5 py-1 text-xs font-medium text-white disabled:opacity-50 cursor-pointer"
+                          >
+                            <CheckCircle2 className="h-3 w-3" /> Activate
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => handleDownload(tpl)}
+                          className="inline-flex items-center gap-1 text-[#EA580C] font-medium hover:underline cursor-pointer pl-1"
+                        >
+                          <Download className="h-3.5 w-3.5" /> .xlsx
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}
@@ -406,6 +588,20 @@ export function Gstr1TemplateManagerView({ token }: Gstr1TemplateManagerViewProp
             ))}
           </div>
         </div>
+      )}
+
+      {/* Dynamic Inspection, Compatibility Report & Mapping Editor Modal */}
+      {inspectingTemplate && (
+        <Gstr1TemplateMappingModal
+          token={token}
+          template={inspectingTemplate}
+          onClose={() => setInspectingTemplate(null)}
+          onTemplateUpdated={(updated, msg) => {
+            if (msg) setNotice(msg);
+            setInspectingTemplate((prev) => (prev && prev.id === updated.id ? updated : prev));
+            void loadTemplates();
+          }}
+        />
       )}
     </div>
   );

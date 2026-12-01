@@ -10,6 +10,10 @@ import {
   validateGstin,
 } from '../shared/gstValidator.ts';
 import {
+  GSTR1_CORE_NON_HSN_DATASETS,
+  GSTR1_DATASET_REGISTRY,
+} from '../shared/gstr1DatasetRegistry.ts';
+import {
   classifyCreditDebitNoteForGstr1,
   classifySalesInvoiceForGstr1,
   formatDateGstr1,
@@ -21,6 +25,11 @@ import type {
   ExtractedInvoice,
   Gstr1ClassificationRules,
   Gstr1ConversionSummary,
+  Gstr1DatasetKey,
+  Gstr1HsnMode,
+  Gstr1MappedSheetSummaryItem,
+  Gstr1SheetMappingEntry,
+  Gstr1TemplateMappingConfig,
   Gstr1TemplateRecord,
   Gstr1ValidationFinding,
   InvoiceLineItem,
@@ -29,17 +38,12 @@ import {
   patchGstr1TemplateWorkbookOoxml,
   type OoxmlSheetPatch,
 } from './gstr1OoxmlPatcher.ts';
-import { readGstr1TemplateFile } from './gstr1Template.ts';
+import {
+  deriveHsnModeFromSheets,
+  normalizeLegacyTemplateToMappingConfig,
+  readGstr1TemplateFile,
+} from './gstr1Template.ts';
 import { EXPORTS_DIR, resolveSafeStoragePath } from './storage.ts';
-
-function normHeader(raw: string): string {
-  return raw
-    .toLowerCase()
-    .replace(/[\r\n]+/g, ' ')
-    .replace(/[^a-z0-9/%]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
 
 function toNum(val: Decimal | string | number): number {
   const n = Number(val instanceof Decimal ? val.toFixed(2) : val);
@@ -64,6 +68,20 @@ interface RateBucket {
   igstAmount: Decimal;
   cgstAmount: Decimal;
   sgstAmount: Decimal;
+}
+
+interface HsnAccumulatorBucket {
+  hsn: string;
+  description: string;
+  uqc: string;
+  rate: number;
+  totalQuantity: Decimal;
+  totalValue: Decimal;
+  taxableValue: Decimal;
+  igst: Decimal;
+  cgst: Decimal;
+  sgst: Decimal;
+  cess: Decimal;
 }
 
 /**
@@ -187,6 +205,8 @@ interface DocsRow {
   cancelled: number;
 }
 
+export type CanonicalGstr1Row = Record<string, string | number>;
+
 export interface Gstr1PreparedData {
   summary: Gstr1ConversionSummary;
   b2bRows: B2bRow[];
@@ -194,8 +214,14 @@ export interface Gstr1PreparedData {
   b2csRows: B2csRow[];
   cdnrRows: CdnrRow[];
   cdnurRows: CdnurRow[];
+  /** Backward-compatible combined HSN rows alias. */
   hsnRows: HsnRow[];
+  hsnCombinedRows: HsnRow[];
+  hsnB2bRows: HsnRow[];
+  hsnB2cRows: HsnRow[];
   docsRows: DocsRow[];
+  datasets: Record<Gstr1DatasetKey, CanonicalGstr1Row[]>;
+  resolvedMappingConfig?: Gstr1TemplateMappingConfig;
 }
 
 function buildDocsSeriesRows(
@@ -248,9 +274,399 @@ function buildDocsSeriesRows(
   return rows;
 }
 
+function accumulateSingleItemIntoHsnMap(
+  targetMap: Map<string, HsnAccumulatorBucket>,
+  hsnClean: string,
+  desc: string,
+  uqc: string,
+  rateDec: Decimal,
+  rateNum: number,
+  item: InvoiceLineItem,
+  sign: 1 | -1
+): void {
+  const key = `${hsnClean}::${desc.toUpperCase()}::${uqc}::${rateDec.toFixed(2)}`;
+  let bucket = targetMap.get(key);
+  if (!bucket) {
+    bucket = {
+      hsn: hsnClean,
+      description: desc,
+      uqc,
+      rate: rateNum,
+      totalQuantity: new Decimal(0),
+      totalValue: new Decimal(0),
+      taxableValue: new Decimal(0),
+      igst: new Decimal(0),
+      cgst: new Decimal(0),
+      sgst: new Decimal(0),
+      cess: new Decimal(0),
+    };
+    targetMap.set(key, bucket);
+  }
+
+  const qty = uqc === 'NA' ? new Decimal(0) : d(item.quantity).times(sign);
+  const taxable = d(item.taxableValue).times(sign);
+  const igst = d(item.igstAmount).times(sign);
+  const cgst = d(item.cgstAmount).times(sign);
+  const sgst = d(item.sgstAmount).times(sign);
+  const cess = d(item.cessAmount).times(sign);
+  const lineGross = taxable.plus(igst).plus(cgst).plus(sgst).plus(cess);
+
+  bucket.totalQuantity = bucket.totalQuantity.plus(qty);
+  bucket.taxableValue = bucket.taxableValue.plus(taxable);
+  bucket.igst = bucket.igst.plus(igst);
+  bucket.cgst = bucket.cgst.plus(cgst);
+  bucket.sgst = bucket.sgst.plus(sgst);
+  bucket.cess = bucket.cess.plus(cess);
+  bucket.totalValue = bucket.totalValue.plus(lineGross);
+}
+
+function finalizeHsnRows(targetMap: Map<string, HsnAccumulatorBucket>): HsnRow[] {
+  return Array.from(targetMap.values())
+    .sort((a, b) => a.hsn.localeCompare(b.hsn) || a.rate - b.rate || a.description.localeCompare(b.description))
+    .map((h) => ({
+      hsn: h.hsn,
+      description: h.description,
+      uqc: h.uqc,
+      totalQuantity: toQtyNum(h.totalQuantity),
+      totalValue: toNum(h.totalValue),
+      rate: h.rate,
+      taxableValue: toNum(h.taxableValue),
+      igst: toNum(h.igst),
+      cgst: toNum(h.cgst),
+      sgst: toNum(h.sgst),
+      cess: toNum(h.cess),
+    }));
+}
+
+function sumHsnMapTaxable(targetMap: Map<string, HsnAccumulatorBucket>): Decimal {
+  let sum = new Decimal(0);
+  for (const bucket of targetMap.values()) {
+    sum = sum.plus(bucket.taxableValue);
+  }
+  return sum;
+}
+
 /**
- * Validates and prepares all GSTR-1 worksheet datasets from verified sales invoices
- * and verified credit/debit notes for a specific client & period.
+ * Validates that the active template's mapping configuration is structurally sound
+ * and covers every applicable non-empty LEGOMARK dataset without silently dropping data.
+ */
+function validateActiveTemplateMappingForExport(params: {
+  activeTemplate: Gstr1TemplateRecord;
+  mappingConfig: Gstr1TemplateMappingConfig;
+  datasets: Record<Gstr1DatasetKey, CanonicalGstr1Row[]>;
+  blockingErrors: Gstr1ValidationFinding[];
+}): {
+  hsnMode: Gstr1HsnMode;
+  mappedSheetRowCounts: Gstr1MappedSheetSummaryItem[];
+  preservedSheetCount: number;
+  clearedOnlySheetNames: string[];
+} {
+  const { activeTemplate, mappingConfig, datasets, blockingErrors } = params;
+  const tplLabel = `${activeTemplate.filename} (${activeTemplate.version})`;
+  const discoveredNames = activeTemplate.discoveredSchema
+    ? new Set(activeTemplate.discoveredSchema.sheets.map((s) => s.sheetName))
+    : null;
+  const ackSet = new Set(mappingConfig.acknowledgedUnmappedSheets || []);
+
+  const populatedByDataset = new Map<Gstr1DatasetKey, Gstr1SheetMappingEntry>();
+  const mappedSheetRowCounts: Gstr1MappedSheetSummaryItem[] = [];
+  const clearedOnlySheetNames: string[] = [];
+  let preservedSheetCount = 0;
+
+  for (const entry of mappingConfig.sheets || []) {
+    if (discoveredNames && !discoveredNames.has(entry.sheetName)) {
+      blockingErrors.push({
+        recordType: 'template',
+        documentNumber: entry.sheetName,
+        severity: 'error',
+        code: 'MISSING_WORKBOOK_SHEET',
+        message: `Template "${tplLabel}" maps worksheet "${entry.sheetName}", which does not exist in the discovered workbook schema.`,
+      });
+      continue;
+    }
+
+    if (entry.classification === 'unmapped_new') {
+      if (entry.sampleRowPolicy !== 'preserve_untouched') {
+        blockingErrors.push({
+          recordType: 'template',
+          documentNumber: entry.sheetName,
+          severity: 'error',
+          code: 'UNSAFE_UNKNOWN_SHEET_POLICY',
+          message: `Unknown worksheet "${entry.sheetName}" in template "${tplLabel}" must use "preserve_untouched" policy.`,
+        });
+      }
+      if (!entry.acknowledgedByAdmin && !ackSet.has(entry.sheetName)) {
+        blockingErrors.push({
+          recordType: 'template',
+          documentNumber: entry.sheetName,
+          severity: 'error',
+          code: 'UNACKNOWLEDGED_TEMPLATE_SHEET',
+          message: `Newly discovered worksheet "${entry.sheetName}" in template "${tplLabel}" has not been acknowledged or mapped by Master Admin.`,
+        });
+      }
+      preservedSheetCount++;
+      continue;
+    }
+
+    if (entry.classification === 'unsupported_preserve') {
+      if (entry.sampleRowPolicy === 'clear_and_populate' || entry.datasetKey) {
+        blockingErrors.push({
+          recordType: 'template',
+          documentNumber: entry.sheetName,
+          severity: 'error',
+          code: 'UNSUPPORTED_SHEET_POPULATE_BLOCKED',
+          message: `Unsupported GSTN worksheet "${entry.sheetName}" in template "${tplLabel}" cannot be populated.`,
+        });
+      }
+      if (entry.sampleRowPolicy === 'clear_sample_only') {
+        clearedOnlySheetNames.push(entry.sheetName);
+      } else {
+        preservedSheetCount++;
+      }
+      continue;
+    }
+
+    if (entry.sampleRowPolicy === 'preserve_untouched') {
+      preservedSheetCount++;
+      continue;
+    }
+
+    if (entry.sampleRowPolicy === 'clear_sample_only') {
+      if (!Number.isInteger(entry.headerRow) || entry.headerRow < 1 || entry.headerRow > 50) {
+        blockingErrors.push({
+          recordType: 'template',
+          documentNumber: entry.sheetName,
+          severity: 'error',
+          code: 'INVALID_TEMPLATE_MAPPING',
+          message: `Worksheet "${entry.sheetName}" in template "${tplLabel}" has an invalid header row (${entry.headerRow}).`,
+        });
+      } else {
+        clearedOnlySheetNames.push(entry.sheetName);
+      }
+      continue;
+    }
+
+    // sampleRowPolicy === 'clear_and_populate'
+    if (!entry.datasetKey || !GSTR1_DATASET_REGISTRY[entry.datasetKey]) {
+      blockingErrors.push({
+        recordType: 'template',
+        documentNumber: entry.sheetName,
+        severity: 'error',
+        code: 'INVALID_TEMPLATE_MAPPING',
+        message: `Worksheet "${entry.sheetName}" in template "${tplLabel}" is set to clear & populate without a valid LEGOMARK dataset.`,
+      });
+      continue;
+    }
+
+    if (!Number.isInteger(entry.headerRow) || entry.headerRow < 1 || entry.headerRow > 50) {
+      blockingErrors.push({
+        recordType: 'template',
+        documentNumber: entry.sheetName,
+        severity: 'error',
+        code: 'INVALID_TEMPLATE_MAPPING',
+        message: `Worksheet "${entry.sheetName}" in template "${tplLabel}" has an invalid header row (${entry.headerRow}).`,
+      });
+      continue;
+    }
+
+    if (populatedByDataset.has(entry.datasetKey)) {
+      blockingErrors.push({
+        recordType: 'template',
+        documentNumber: entry.sheetName,
+        severity: 'error',
+        code: 'DUPLICATE_DATASET_MAPPING',
+        message: `Dataset "${entry.datasetKey}" is mapped to multiple worksheets ("${populatedByDataset.get(entry.datasetKey)!.sheetName}" and "${entry.sheetName}") in template "${tplLabel}".`,
+      });
+      continue;
+    }
+
+    const def = GSTR1_DATASET_REGISTRY[entry.datasetKey];
+    const colMap = entry.columnMappings || {};
+    const missingRequired: string[] = [];
+    const seenCols = new Map<number, string>();
+
+    for (const field of def.fields) {
+      const binding = colMap[field.fieldKey];
+      if (!binding) {
+        if (field.required) missingRequired.push(field.label);
+        continue;
+      }
+      if (!Number.isInteger(binding.colIndex) || binding.colIndex < 1) {
+        blockingErrors.push({
+          recordType: 'template',
+          documentNumber: entry.sheetName,
+          severity: 'error',
+          code: 'INVALID_COLUMN_MAPPING',
+          message: `Worksheet "${entry.sheetName}" has an invalid column index for field "${field.label}".`,
+        });
+        continue;
+      }
+      if (seenCols.has(binding.colIndex)) {
+        blockingErrors.push({
+          recordType: 'template',
+          documentNumber: entry.sheetName,
+          severity: 'error',
+          code: 'DUPLICATE_COLUMN_MAPPING',
+          message: `Worksheet "${entry.sheetName}" maps multiple fields ("${seenCols.get(binding.colIndex)}" and "${field.label}") to column #${binding.colIndex}.`,
+        });
+      } else {
+        seenCols.set(binding.colIndex, field.label);
+      }
+    }
+
+    if (missingRequired.length > 0) {
+      blockingErrors.push({
+        recordType: 'template',
+        documentNumber: entry.sheetName,
+        severity: 'error',
+        code: 'MISSING_REQUIRED_COLUMN_MAPPING',
+        message: `Worksheet "${entry.sheetName}" (${def.displayName}) in template "${tplLabel}" is missing required column mapping(s): ${missingRequired.join(', ')}.`,
+      });
+    }
+
+    populatedByDataset.set(entry.datasetKey, entry);
+    mappedSheetRowCounts.push({
+      sheetName: entry.sheetName,
+      datasetKey: entry.datasetKey,
+      displayName: def.displayName,
+      classification: entry.classification,
+      headerRow: entry.headerRow,
+      rowCount: datasets[entry.datasetKey].length,
+    });
+  }
+
+  // Re-derive HSN mode strictly from actual populated sheets
+  const hasCombined = populatedByDataset.has('hsn_combined');
+  const hasB2bHsn = populatedByDataset.has('hsn_b2b');
+  const hasB2cHsn = populatedByDataset.has('hsn_b2c');
+  const hsnMode = deriveHsnModeFromSheets(mappingConfig.sheets || []);
+
+  if (hasCombined && (hasB2bHsn || hasB2cHsn)) {
+    blockingErrors.push({
+      recordType: 'template',
+      documentNumber: activeTemplate.version,
+      severity: 'error',
+      code: 'CONFLICTING_HSN_MODE',
+      message: `Template "${tplLabel}" maps both combined HSN ("hsn_combined") and split HSN ("hsn_b2b"/"hsn_b2c") simultaneously. Ask Master Admin to fix the template mapping.`,
+    });
+  }
+
+  // Block export if any non-empty core dataset has no mapped target worksheet
+  for (const dsKey of GSTR1_CORE_NON_HSN_DATASETS) {
+    const rowCount = datasets[dsKey].length;
+    if (rowCount > 0 && !populatedByDataset.has(dsKey)) {
+      const def = GSTR1_DATASET_REGISTRY[dsKey];
+      blockingErrors.push({
+        recordType: 'template',
+        documentNumber: dsKey,
+        severity: 'error',
+        code: 'UNMAPPED_REQUIRED_DATASET',
+        message: `Client has ${rowCount} verified row(s) for "${def.displayName}", but active template "${tplLabel}" has no worksheet mapped to "${dsKey}". Export blocked to prevent silent data loss.`,
+      });
+    }
+  }
+
+  // Block export if applicable HSN data cannot be mapped to the active template's HSN schedule(s)
+  const totalCombinedHsn = datasets.hsn_combined.length;
+  const totalB2bHsn = datasets.hsn_b2b.length;
+  const totalB2cHsn = datasets.hsn_b2c.length;
+
+  if (hsnMode === 'split') {
+    if (!hasB2bHsn || !hasB2cHsn) {
+      const missingParts: string[] = [];
+      if (!hasB2bHsn) missingParts.push(`hsn_b2b (${totalB2bHsn} client row(s))`);
+      if (!hasB2cHsn) missingParts.push(`hsn_b2c (${totalB2cHsn} client row(s))`);
+      blockingErrors.push({
+        recordType: 'template',
+        documentNumber: activeTemplate.version,
+        severity: 'error',
+        code: 'UNMAPPED_HSN_DATASET',
+        message: `Active template "${tplLabel}" uses split HSN mode but is missing mapping for: ${missingParts.join(', ')}. Both hsn_b2b and hsn_b2c must be mapped.`,
+      });
+    }
+  } else if (hsnMode === 'single') {
+    if (totalCombinedHsn > 0 && !hasCombined) {
+      blockingErrors.push({
+        recordType: 'template',
+        documentNumber: activeTemplate.version,
+        severity: 'error',
+        code: 'UNMAPPED_HSN_DATASET',
+        message: `Client has ${totalCombinedHsn} HSN summary row(s), but active template "${tplLabel}" does not map dataset "hsn_combined".`,
+      });
+    }
+  } else if (totalCombinedHsn > 0) {
+    blockingErrors.push({
+      recordType: 'template',
+      documentNumber: activeTemplate.version,
+      severity: 'error',
+      code: 'UNMAPPED_HSN_DATASET',
+      message: `Client has ${totalCombinedHsn} HSN summary row(s), but active template "${tplLabel}" has no HSN worksheet mapped (neither single "hsn" nor split "hsn(b2b)" + "hsn(b2c)"). Export blocked to prevent silent data loss.`,
+    });
+  }
+
+  // Guard compliance-critical optional fields: never silently drop non-empty client data
+  const checkOptionalComplianceField = (
+    dsKey: Gstr1DatasetKey,
+    fieldKey: string,
+    fieldLabel: string,
+    predicate: (row: CanonicalGstr1Row) => boolean
+  ) => {
+    const entry = populatedByDataset.get(dsKey);
+    if (!entry) return;
+    if (entry.columnMappings?.[fieldKey]) return;
+    const affectedCount = datasets[dsKey].filter(predicate).length;
+    if (affectedCount > 0) {
+      blockingErrors.push({
+        recordType: 'template',
+        documentNumber: entry.sheetName,
+        severity: 'error',
+        code: 'UNMAPPED_COMPLIANCE_FIELD',
+        message: `${affectedCount} row(s) in "${GSTR1_DATASET_REGISTRY[dsKey].displayName}" contain "${fieldLabel}" data, but worksheet "${entry.sheetName}" in template "${tplLabel}" does not map that column. Export blocked to avoid silently discarding compliance data.`,
+      });
+    }
+  };
+
+  for (const dsKey of ['b2b_sez_de', 'b2cl', 'b2cs'] as Gstr1DatasetKey[]) {
+    checkOptionalComplianceField(
+      dsKey,
+      'ecommerceGstin',
+      'E-Commerce GSTIN',
+      (r) => String(r.ecommerceGstin || '').trim().length > 0
+    );
+  }
+  for (const dsKey of ['b2b_sez_de', 'b2cl', 'b2cs', 'cdnr', 'cdnur'] as Gstr1DatasetKey[]) {
+    checkOptionalComplianceField(
+      dsKey,
+      'applicablePct',
+      'Applicable % of Tax Rate',
+      (r) => r.applicablePct !== '' && r.applicablePct !== undefined
+    );
+  }
+  checkOptionalComplianceField(
+    'cdnr',
+    'reverseCharge',
+    'Reverse Charge',
+    (r) => r.reverseCharge === 'Y'
+  );
+  checkOptionalComplianceField(
+    'cdnr',
+    'noteSupplyType',
+    'Note Supply Type',
+    (r) => Boolean(r.noteSupplyType && r.noteSupplyType !== 'Regular B2B')
+  );
+
+  return {
+    hsnMode,
+    mappedSheetRowCounts,
+    preservedSheetCount,
+    clearedOnlySheetNames,
+  };
+}
+
+/**
+ * Validates and prepares all canonical GSTR-1 worksheet datasets from verified sales invoices
+ * and verified credit/debit notes for a specific client & period, dynamically validated against
+ * the active template's approved mapping configuration.
  */
 export function previewAndValidateGstr1(params: {
   client: ClientRecord;
@@ -360,22 +776,14 @@ export function previewAndValidateGstr1(params: {
   >();
   const cdnrRows: CdnrRow[] = [];
   const cdnurRows: CdnurRow[] = [];
-  const hsnMap = new Map<
-    string,
-    {
-      hsn: string;
-      description: string;
-      uqc: string;
-      rate: number;
-      totalQuantity: Decimal;
-      totalValue: Decimal;
-      taxableValue: Decimal;
-      igst: Decimal;
-      cgst: Decimal;
-      sgst: Decimal;
-      cess: Decimal;
-    }
-  >();
+
+  // Deterministic HSN accumulators:
+  // - hsnCombinedMap: V2.0 single "hsn" worksheet
+  // - hsnB2bMap: V2.2+ "hsn(b2b)" (B2B/SEZ/DE invoices + registered CDNR credit/debit notes)
+  // - hsnB2cMap: V2.2+ "hsn(b2c)" (B2CL/B2CS invoices + unregistered CDNUR credit/debit notes)
+  const hsnCombinedMap = new Map<string, HsnAccumulatorBucket>();
+  const hsnB2bMap = new Map<string, HsnAccumulatorBucket>();
+  const hsnB2cMap = new Map<string, HsnAccumulatorBucket>();
 
   let totalTaxable = new Decimal(0);
   let totalInvoiceVal = new Decimal(0);
@@ -383,6 +791,7 @@ export function previewAndValidateGstr1(params: {
   let totalCgst = new Decimal(0);
   let totalSgst = new Decimal(0);
   let totalCess = new Decimal(0);
+  let hasMissingHsn = false;
 
   const issuedSalesInvoiceNumbers: string[] = [];
   const issuedCreditNoteNumbers: string[] = [];
@@ -391,14 +800,17 @@ export function previewAndValidateGstr1(params: {
   const accumulateHsn = (
     items: InvoiceLineItem[],
     sign: 1 | -1,
+    scope: 'b2b' | 'b2c',
     docNumber: string,
     recordType: 'invoice' | 'credit_note' | 'debit_note',
     recordId: string
   ) => {
+    const scopedMap = scope === 'b2b' ? hsnB2bMap : hsnB2cMap;
     for (let idx = 0; idx < items.length; idx++) {
       const it = items[idx];
       const hsnClean = (it.hsnCode || '').trim();
       if (!hsnClean) {
+        hasMissingHsn = true;
         blockingErrors.push({
           recordType,
           recordId,
@@ -413,41 +825,27 @@ export function previewAndValidateGstr1(params: {
       const uqc = normalizeUqcForGstr1(it.units, hsnClean);
       const rateDec = d(it.gstRate);
       const rateNum = toRateNum(rateDec.toString());
-      const key = `${hsnClean}::${desc.toUpperCase()}::${uqc}::${rateDec.toFixed(2)}`;
 
-      let bucket = hsnMap.get(key);
-      if (!bucket) {
-        bucket = {
-          hsn: hsnClean,
-          description: desc,
-          uqc,
-          rate: rateNum,
-          totalQuantity: new Decimal(0),
-          totalValue: new Decimal(0),
-          taxableValue: new Decimal(0),
-          igst: new Decimal(0),
-          cgst: new Decimal(0),
-          sgst: new Decimal(0),
-          cess: new Decimal(0),
-        };
-        hsnMap.set(key, bucket);
-      }
-
-      const qty = uqc === 'NA' ? new Decimal(0) : d(it.quantity).times(sign);
-      const taxable = d(it.taxableValue).times(sign);
-      const igst = d(it.igstAmount).times(sign);
-      const cgst = d(it.cgstAmount).times(sign);
-      const sgst = d(it.sgstAmount).times(sign);
-      const cess = d(it.cessAmount).times(sign);
-      const lineGross = taxable.plus(igst).plus(cgst).plus(sgst).plus(cess);
-
-      bucket.totalQuantity = bucket.totalQuantity.plus(qty);
-      bucket.taxableValue = bucket.taxableValue.plus(taxable);
-      bucket.igst = bucket.igst.plus(igst);
-      bucket.cgst = bucket.cgst.plus(cgst);
-      bucket.sgst = bucket.sgst.plus(sgst);
-      bucket.cess = bucket.cess.plus(cess);
-      bucket.totalValue = bucket.totalValue.plus(lineGross);
+      accumulateSingleItemIntoHsnMap(
+        hsnCombinedMap,
+        hsnClean,
+        desc,
+        uqc,
+        rateDec,
+        rateNum,
+        it,
+        sign
+      );
+      accumulateSingleItemIntoHsnMap(
+        scopedMap,
+        hsnClean,
+        desc,
+        uqc,
+        rateDec,
+        rateNum,
+        it,
+        sign
+      );
     }
   };
 
@@ -615,7 +1013,7 @@ export function previewAndValidateGstr1(params: {
         });
       }
       issuedSalesInvoiceNumbers.push(docNo);
-      accumulateHsn(inv.items, 1, docNo, 'invoice', inv.id);
+      accumulateHsn(inv.items, 1, 'b2b', docNo, 'invoice', inv.id);
     } else if (cls.bucket === 'b2cl') {
       for (const rb of rateBuckets) {
         b2clRows.push({
@@ -631,7 +1029,7 @@ export function previewAndValidateGstr1(params: {
         });
       }
       issuedSalesInvoiceNumbers.push(docNo);
-      accumulateHsn(inv.items, 1, docNo, 'invoice', inv.id);
+      accumulateHsn(inv.items, 1, 'b2c', docNo, 'invoice', inv.id);
     } else if (cls.bucket === 'b2cs') {
       const b2csType: 'E' | 'OE' = ecomGstin ? 'E' : 'OE';
       for (const rb of rateBuckets) {
@@ -653,7 +1051,7 @@ export function previewAndValidateGstr1(params: {
         group.cessAmount = group.cessAmount.plus(rb.cessAmount);
       }
       issuedSalesInvoiceNumbers.push(docNo);
-      accumulateHsn(inv.items, 1, docNo, 'invoice', inv.id);
+      accumulateHsn(inv.items, 1, 'b2c', docNo, 'invoice', inv.id);
     } else if (cls.bucket === 'cdnr') {
       const nType: 'C' | 'D' = inv.docType === 'Credit Note' ? 'C' : 'D';
       for (const rb of rateBuckets) {
@@ -675,7 +1073,7 @@ export function previewAndValidateGstr1(params: {
       }
       if (nType === 'C') issuedCreditNoteNumbers.push(docNo);
       else issuedDebitNoteNumbers.push(docNo);
-      accumulateHsn(inv.items, nType === 'C' ? -1 : 1, docNo, 'invoice', inv.id);
+      accumulateHsn(inv.items, nType === 'C' ? -1 : 1, 'b2b', docNo, 'invoice', inv.id);
     } else if (cls.bucket === 'cdnur') {
       const nType: 'C' | 'D' = inv.docType === 'Credit Note' ? 'C' : 'D';
       for (const rb of rateBuckets) {
@@ -694,7 +1092,7 @@ export function previewAndValidateGstr1(params: {
       }
       if (nType === 'C') issuedCreditNoteNumbers.push(docNo);
       else issuedDebitNoteNumbers.push(docNo);
-      accumulateHsn(inv.items, nType === 'C' ? -1 : 1, docNo, 'invoice', inv.id);
+      accumulateHsn(inv.items, nType === 'C' ? -1 : 1, 'b2c', docNo, 'invoice', inv.id);
     }
 
     const sign = inv.docType === 'Credit Note' ? -1 : 1;
@@ -854,6 +1252,7 @@ export function previewAndValidateGstr1(params: {
           cessAmount: toNum(rb.cessAmount),
         });
       }
+      accumulateHsn(note.items, sign, 'b2b', docNo, recType, note.id);
     } else {
       for (const rb of rateBuckets) {
         cdnurRows.push({
@@ -869,12 +1268,11 @@ export function previewAndValidateGstr1(params: {
           cessAmount: toNum(rb.cessAmount),
         });
       }
+      accumulateHsn(note.items, sign, 'b2c', docNo, recType, note.id);
     }
 
     if (nTypeCode === 'C') issuedCreditNoteNumbers.push(docNo);
     else issuedDebitNoteNumbers.push(docNo);
-
-    accumulateHsn(note.items, sign, docNo, recType, note.id);
 
     totalTaxable = totalTaxable.plus(sumRateTaxable.times(sign));
     totalInvoiceVal = totalInvoiceVal.plus(noteValDec.times(sign));
@@ -882,6 +1280,24 @@ export function previewAndValidateGstr1(params: {
     totalCgst = totalCgst.plus(d(note.computedCgstTotal).times(sign));
     totalSgst = totalSgst.plus(d(note.computedSgstTotal).times(sign));
     totalCess = totalCess.plus(d(note.computedCessTotal).times(sign));
+  }
+
+  // Reconcile combined and split HSN net taxable values against net totalTaxable
+  if (!hasMissingHsn && (verifiedInvoices.length > 0 || verifiedNotes.length > 0)) {
+    const combinedHsnTaxable = sumHsnMapTaxable(hsnCombinedMap);
+    const splitHsnTaxable = sumHsnMapTaxable(hsnB2bMap).plus(sumHsnMapTaxable(hsnB2cMap));
+    if (
+      combinedHsnTaxable.minus(totalTaxable).abs().gt(tolerance) ||
+      splitHsnTaxable.minus(totalTaxable).abs().gt(tolerance)
+    ) {
+      blockingErrors.push({
+        recordType: 'template',
+        documentNumber: 'HSN',
+        severity: 'error',
+        code: 'HSN_RECONCILIATION_MISMATCH',
+        message: `HSN net taxable total (combined ₹${fmt2(combinedHsnTaxable)}, split B2B+B2C ₹${fmt2(splitHsnTaxable)}) does not reconcile with net outward taxable value (₹${fmt2(totalTaxable)}).`,
+      });
+    }
   }
 
   const b2csRows: B2csRow[] = Array.from(b2csMap.values())
@@ -896,27 +1312,52 @@ export function previewAndValidateGstr1(params: {
       ecommerceGstin: g.ecommerceGstin,
     }));
 
-  const hsnRows: HsnRow[] = Array.from(hsnMap.values())
-    .sort((a, b) => a.hsn.localeCompare(b.hsn) || a.rate - b.rate)
-    .map((h) => ({
-      hsn: h.hsn,
-      description: h.description,
-      uqc: h.uqc,
-      totalQuantity: toQtyNum(h.totalQuantity),
-      totalValue: toNum(h.totalValue),
-      rate: h.rate,
-      taxableValue: toNum(h.taxableValue),
-      igst: toNum(h.igst),
-      cgst: toNum(h.cgst),
-      sgst: toNum(h.sgst),
-      cess: toNum(h.cess),
-    }));
+  const hsnCombinedRows = finalizeHsnRows(hsnCombinedMap);
+  const hsnB2bRows = finalizeHsnRows(hsnB2bMap);
+  const hsnB2cRows = finalizeHsnRows(hsnB2cMap);
 
   const docsRows: DocsRow[] = [
     ...buildDocsSeriesRows('Invoices for outward supply', issuedSalesInvoiceNumbers),
     ...buildDocsSeriesRows('Credit Note', issuedCreditNoteNumbers),
     ...buildDocsSeriesRows('Debit Note', issuedDebitNoteNumbers),
   ];
+
+  const datasets: Record<Gstr1DatasetKey, CanonicalGstr1Row[]> = {
+    b2b_sez_de: b2bRows as unknown as CanonicalGstr1Row[],
+    b2cl: b2clRows as unknown as CanonicalGstr1Row[],
+    b2cs: b2csRows as unknown as CanonicalGstr1Row[],
+    cdnr: cdnrRows as unknown as CanonicalGstr1Row[],
+    cdnur: cdnurRows as unknown as CanonicalGstr1Row[],
+    hsn_combined: hsnCombinedRows as unknown as CanonicalGstr1Row[],
+    hsn_b2b: hsnB2bRows as unknown as CanonicalGstr1Row[],
+    hsn_b2c: hsnB2cRows as unknown as CanonicalGstr1Row[],
+    docs: docsRows as unknown as CanonicalGstr1Row[],
+  };
+
+  let resolvedMappingConfig: Gstr1TemplateMappingConfig | undefined;
+  let templateValidationMeta:
+    | {
+        hsnMode: Gstr1HsnMode;
+        mappedSheetRowCounts: Gstr1MappedSheetSummaryItem[];
+        preservedSheetCount: number;
+        clearedOnlySheetNames: string[];
+      }
+    | undefined;
+
+  if (activeTemplate) {
+    resolvedMappingConfig = normalizeLegacyTemplateToMappingConfig(activeTemplate);
+    templateValidationMeta = validateActiveTemplateMappingForExport({
+      activeTemplate,
+      mappingConfig: resolvedMappingConfig,
+      datasets,
+      blockingErrors,
+    });
+  }
+
+  const effectiveHsnRowCount =
+    templateValidationMeta?.hsnMode === 'split'
+      ? hsnB2bRows.length + hsnB2cRows.length
+      : hsnCombinedRows.length;
 
   const summary: Gstr1ConversionSummary = {
     totalSourceInvoices: salesInvoices.length,
@@ -931,9 +1372,18 @@ export function previewAndValidateGstr1(params: {
       b2cs: b2csRows.length,
       cdnr: cdnrRows.length,
       cdnur: cdnurRows.length,
-      hsn: hsnRows.length,
+      hsn: effectiveHsnRowCount,
       docs: docsRows.length,
     },
+    ...(activeTemplate && templateValidationMeta
+      ? {
+          templateVersion: activeTemplate.version,
+          hsnMode: templateValidationMeta.hsnMode,
+          mappedSheetRowCounts: templateValidationMeta.mappedSheetRowCounts,
+          preservedSheetCount: templateValidationMeta.preservedSheetCount,
+          clearedOnlySheetNames: templateValidationMeta.clearedOnlySheetNames,
+        }
+      : {}),
     totalTaxableValue: fmt2(totalTaxable),
     totalInvoiceValue: fmt2(totalInvoiceVal),
     totalIgst: fmt2(totalIgst),
@@ -952,32 +1402,28 @@ export function previewAndValidateGstr1(params: {
     b2csRows,
     cdnrRows,
     cdnurRows,
-    hsnRows,
+    hsnRows: hsnCombinedRows,
+    hsnCombinedRows,
+    hsnB2bRows,
+    hsnB2cRows,
     docsRows,
+    datasets,
+    resolvedMappingConfig,
   };
 }
 
-function findColumnIndex(headers: string[], matchers: RegExp[]): number {
-  const normed = headers.map(normHeader);
-  for (const rx of matchers) {
-    const idx = normed.findIndex((h) => rx.test(h));
-    if (idx !== -1) return idx + 1; // 1-based OOXML column index
-  }
-  return -1;
-}
-
-const RECEIVER_NAME_MATCHERS: RegExp[] = [
-  /receiver(?:s|\s+s)?\s+name/i,
-  /recipient(?:s|\s+s)?\s+name/i,
-  /name\s+of\s+recipient/i,
-];
-
 /**
- * Populates the actual active official GSTR-1 Excel template workbook (.xlsx)
- * via surgical OOXML ZIP/XML patching:
- * - Preserves all 21 worksheets, original styles, merged cells, formulas, dropdowns,
- *   hidden Master/Help sheets, and <extLst>/<x14:dataValidations>.
- * - Clears all Row 5+ sample rows on EVERY supported sheet (including sheets with 0 rows).
+ * Populates the active official GSTR-1 Excel template workbook (.xlsx) dynamically
+ * from its approved `mappingConfig` via surgical OOXML ZIP/XML patching:
+ * - Zero hardcoded worksheet counts, sheet names, header rows, or column letters.
+ * - Supports V2.0 single-HSN (`hsn_combined`), V2.2+ split-HSN (`hsn_b2b` + `hsn_b2c`),
+ *   and future renamed/reordered worksheets via approved mappingConfig.
+ * - Preserves all original worksheets, formulas, styles, merged cells, hidden sheets,
+ *   dropdowns, relationships, and <extLst>/<x14:dataValidations>.
+ * - Enforces per-sheet sampleRowPolicy:
+ *   - `clear_and_populate`: clears sample rows below `headerRow` and populates mapped dataset rows (including 0-row clears).
+ *   - `clear_sample_only`: clears sample rows below `headerRow` without writing rows (blocked on `unmapped_new`).
+ *   - `preserve_untouched`: omits sheet from patches so its XML remains byte-for-byte identical.
  */
 export async function populateGstr1TemplateWorkbook(params: {
   templateBuffer: Buffer;
@@ -985,250 +1431,87 @@ export async function populateGstr1TemplateWorkbook(params: {
   prepared: Gstr1PreparedData;
 }): Promise<Buffer> {
   const { templateBuffer, template, prepared } = params;
+  const mappingConfig =
+    prepared.resolvedMappingConfig ?? normalizeLegacyTemplateToMappingConfig(template);
 
-  const getSheetMeta = (key: 'b2b' | 'b2cl' | 'b2cs' | 'cdnr' | 'cdnur' | 'hsn' | 'docs') =>
-    template.validatedSheets.find((s) => s.logicalKey === key);
+  // Re-verify template mapping & non-empty dataset coverage even if caller bypassed preview
+  const guardErrors: Gstr1ValidationFinding[] = [];
+  validateActiveTemplateMappingForExport({
+    activeTemplate: template,
+    mappingConfig,
+    datasets: prepared.datasets,
+    blockingErrors: guardErrors,
+  });
+  if (guardErrors.length > 0) {
+    throw new Error(guardErrors[0].message);
+  }
 
   const patches: OoxmlSheetPatch[] = [];
 
-  // 1. b2b,sez,de (always patched so sample rows are cleared even if 0 rows)
-  const b2bMeta = getSheetMeta('b2b');
-  if (b2bMeta) {
-    const h = b2bMeta.headers;
-    const cGstin = findColumnIndex(h, [/gstin.*recipient/i, /^gstin/i]);
-    const cName = findColumnIndex(h, RECEIVER_NAME_MATCHERS);
-    const cInvNo = findColumnIndex(h, [/invoice\s*number/i, /invoice\s*no/i]);
-    const cInvDate = findColumnIndex(h, [/invoice\s*date/i]);
-    const cInvVal = findColumnIndex(h, [/invoice\s*value/i]);
-    const cPos = findColumnIndex(h, [/place\s*of\s*supply/i]);
-    const cRc = findColumnIndex(h, [/reverse\s*charge/i]);
-    const cAppPct = findColumnIndex(h, [/applicable.*tax\s*rate/i]);
-    const cInvType = findColumnIndex(h, [/invoice\s*type/i]);
-    const cEcom = findColumnIndex(h, [/e\s*commerce\s*gstin/i]);
-    const cRate = findColumnIndex(h, [/^rate(?:\s*%)?$/i, /^tax\s*rate(?:\s*%)?$/i]);
-    const cTaxable = findColumnIndex(h, [/taxable\s*value/i]);
-    const cCess = findColumnIndex(h, [/\bcess\b/i]);
+  for (const entry of mappingConfig.sheets) {
+    if (entry.sampleRowPolicy === 'preserve_untouched') {
+      continue;
+    }
+
+    if (entry.sampleRowPolicy === 'clear_sample_only') {
+      if (entry.classification === 'unmapped_new') {
+        throw new Error(
+          `Unknown worksheet "${entry.sheetName}" cannot clear sample rows; it must remain untouched.`
+        );
+      }
+      patches.push({
+        sheetName: entry.sheetName,
+        headerRow: entry.headerRow,
+        rows: [],
+      });
+      continue;
+    }
+
+    // sampleRowPolicy === 'clear_and_populate'
+    if (
+      entry.classification === 'unmapped_new' ||
+      entry.classification === 'unsupported_preserve'
+    ) {
+      throw new Error(
+        `Worksheet "${entry.sheetName}" (${entry.classification}) cannot be populated.`
+      );
+    }
+
+    if (!entry.datasetKey || !GSTR1_DATASET_REGISTRY[entry.datasetKey]) {
+      throw new Error(
+        `Worksheet "${entry.sheetName}" has no valid canonical LEGOMARK dataset mapping.`
+      );
+    }
+
+    const def = GSTR1_DATASET_REGISTRY[entry.datasetKey];
+    const datasetRows = prepared.datasets[entry.datasetKey] || [];
+
+    // Resolve strictly approved column bindings sorted left-to-right by 1-based colIndex
+    const boundFields = def.fields
+      .filter((f) => Boolean(entry.columnMappings?.[f.fieldKey]))
+      .map((f) => ({
+        fieldKey: f.fieldKey,
+        colIndex: entry.columnMappings[f.fieldKey].colIndex,
+      }))
+      .sort((a, b) => a.colIndex - b.colIndex);
+
+    const mappedRows: Array<Array<[number, string | number]>> = datasetRows.map((row) =>
+      boundFields.map(({ fieldKey, colIndex }) => {
+        const val = row[fieldKey];
+        return [colIndex, val === undefined || val === null ? '' : val];
+      })
+    );
 
     patches.push({
-      sheetName: b2bMeta.sheetName,
-      headerRow: b2bMeta.headerRow,
-      rows: prepared.b2bRows.map((r) => [
-        [cGstin, r.gstin],
-        [cName, r.receiverName],
-        [cInvNo, r.invoiceNumber],
-        [cInvDate, r.invoiceDate],
-        [cInvVal, r.invoiceValue],
-        [cPos, r.placeOfSupply],
-        [cRc, r.reverseCharge],
-        [cAppPct, r.applicablePct],
-        [cInvType, r.invoiceType],
-        [cEcom, r.ecommerceGstin],
-        [cRate, r.rate],
-        [cTaxable, r.taxableValue],
-        [cCess, r.cessAmount],
-      ]),
+      sheetName: entry.sheetName,
+      headerRow: entry.headerRow,
+      rows: mappedRows,
     });
   }
 
-  // 2. b2cl
-  const b2clMeta = getSheetMeta('b2cl');
-  if (b2clMeta) {
-    const h = b2clMeta.headers;
-    const cInvNo = findColumnIndex(h, [/invoice\s*number/i, /invoice\s*no/i]);
-    const cInvDate = findColumnIndex(h, [/invoice\s*date/i]);
-    const cInvVal = findColumnIndex(h, [/invoice\s*value/i]);
-    const cPos = findColumnIndex(h, [/place\s*of\s*supply/i]);
-    const cAppPct = findColumnIndex(h, [/applicable.*tax\s*rate/i]);
-    const cRate = findColumnIndex(h, [/^rate(?:\s*%)?$/i, /^tax\s*rate(?:\s*%)?$/i]);
-    const cTaxable = findColumnIndex(h, [/taxable\s*value/i]);
-    const cCess = findColumnIndex(h, [/\bcess\b/i]);
-    const cEcom = findColumnIndex(h, [/e\s*commerce\s*gstin/i]);
-
-    patches.push({
-      sheetName: b2clMeta.sheetName,
-      headerRow: b2clMeta.headerRow,
-      rows: prepared.b2clRows.map((r) => [
-        [cInvNo, r.invoiceNumber],
-        [cInvDate, r.invoiceDate],
-        [cInvVal, r.invoiceValue],
-        [cPos, r.placeOfSupply],
-        [cAppPct, r.applicablePct],
-        [cRate, r.rate],
-        [cTaxable, r.taxableValue],
-        [cCess, r.cessAmount],
-        [cEcom, r.ecommerceGstin],
-      ]),
-    });
-  }
-
-  // 3. b2cs
-  const b2csMeta = getSheetMeta('b2cs');
-  if (b2csMeta) {
-    const h = b2csMeta.headers;
-    const cType = findColumnIndex(h, [/^type$/i]);
-    const cPos = findColumnIndex(h, [/place\s*of\s*supply/i]);
-    const cAppPct = findColumnIndex(h, [/applicable.*tax\s*rate/i]);
-    const cRate = findColumnIndex(h, [/^rate(?:\s*%)?$/i, /^tax\s*rate(?:\s*%)?$/i]);
-    const cTaxable = findColumnIndex(h, [/taxable\s*value/i]);
-    const cCess = findColumnIndex(h, [/\bcess\b/i]);
-    const cEcom = findColumnIndex(h, [/e\s*commerce\s*gstin/i]);
-
-    patches.push({
-      sheetName: b2csMeta.sheetName,
-      headerRow: b2csMeta.headerRow,
-      rows: prepared.b2csRows.map((r) => [
-        [cType, r.type],
-        [cPos, r.placeOfSupply],
-        [cAppPct, r.applicablePct],
-        [cRate, r.rate],
-        [cTaxable, r.taxableValue],
-        [cCess, r.cessAmount],
-        [cEcom, r.ecommerceGstin],
-      ]),
-    });
-  }
-
-  // 4. cdnr
-  const cdnrMeta = getSheetMeta('cdnr');
-  if (cdnrMeta) {
-    const h = cdnrMeta.headers;
-    const cGstin = findColumnIndex(h, [/gstin.*recipient/i, /^gstin/i]);
-    const cName = findColumnIndex(h, RECEIVER_NAME_MATCHERS);
-    const cNoteNo = findColumnIndex(h, [
-      /note.*number/i,
-      /document\/?note\s*number/i,
-      /note\/?voucher\s*number/i,
-    ]);
-    const cNoteDate = findColumnIndex(h, [/note.*date/i, /document\/?note\s*date/i]);
-    const cNoteType = findColumnIndex(h, [/note\s*type/i, /document\s*type/i]);
-    const cPos = findColumnIndex(h, [/place\s*of\s*supply/i]);
-    const cRc = findColumnIndex(h, [/reverse\s*charge/i]);
-    const cSupplyType = findColumnIndex(h, [/note\s*supply\s*type/i]);
-    const cNoteVal = findColumnIndex(h, [/note.*value/i]);
-    const cAppPct = findColumnIndex(h, [/applicable.*tax\s*rate/i]);
-    const cRate = findColumnIndex(h, [/^rate(?:\s*%)?$/i, /^tax\s*rate(?:\s*%)?$/i]);
-    const cTaxable = findColumnIndex(h, [/taxable\s*value/i]);
-    const cCess = findColumnIndex(h, [/\bcess\b/i]);
-
-    patches.push({
-      sheetName: cdnrMeta.sheetName,
-      headerRow: cdnrMeta.headerRow,
-      rows: prepared.cdnrRows.map((r) => [
-        [cGstin, r.gstin],
-        [cName, r.receiverName],
-        [cNoteNo, r.noteNumber],
-        [cNoteDate, r.noteDate],
-        [cNoteType, r.noteType],
-        [cPos, r.placeOfSupply],
-        [cRc, r.reverseCharge],
-        [cSupplyType, r.noteSupplyType],
-        [cNoteVal, r.noteValue],
-        [cAppPct, r.applicablePct],
-        [cRate, r.rate],
-        [cTaxable, r.taxableValue],
-        [cCess, r.cessAmount],
-      ]),
-    });
-  }
-
-  // 5. cdnur
-  const cdnurMeta = getSheetMeta('cdnur');
-  if (cdnurMeta) {
-    const h = cdnurMeta.headers;
-    const cUrType = findColumnIndex(h, [/ur\s*type/i]);
-    const cNoteNo = findColumnIndex(h, [
-      /note.*number/i,
-      /document\/?note\s*number/i,
-      /note\/?voucher\s*number/i,
-    ]);
-    const cNoteDate = findColumnIndex(h, [/note.*date/i, /document\/?note\s*date/i]);
-    const cNoteType = findColumnIndex(h, [/note\s*type/i, /document\s*type/i]);
-    const cPos = findColumnIndex(h, [/place\s*of\s*supply/i]);
-    const cNoteVal = findColumnIndex(h, [/note.*value/i]);
-    const cAppPct = findColumnIndex(h, [/applicable.*tax\s*rate/i]);
-    const cRate = findColumnIndex(h, [/^rate(?:\s*%)?$/i, /^tax\s*rate(?:\s*%)?$/i]);
-    const cTaxable = findColumnIndex(h, [/taxable\s*value/i]);
-    const cCess = findColumnIndex(h, [/\bcess\b/i]);
-
-    patches.push({
-      sheetName: cdnurMeta.sheetName,
-      headerRow: cdnurMeta.headerRow,
-      rows: prepared.cdnurRows.map((r) => [
-        [cUrType, r.urType],
-        [cNoteNo, r.noteNumber],
-        [cNoteDate, r.noteDate],
-        [cNoteType, r.noteType],
-        [cPos, r.placeOfSupply],
-        [cNoteVal, r.noteValue],
-        [cAppPct, r.applicablePct],
-        [cRate, r.rate],
-        [cTaxable, r.taxableValue],
-        [cCess, r.cessAmount],
-      ]),
-    });
-  }
-
-  // 6. hsn (single official "hsn" worksheet)
-  const hsnMeta = getSheetMeta('hsn');
-  if (hsnMeta) {
-    const h = hsnMeta.headers;
-    const cHsn = findColumnIndex(h, [/^hsn$/i, /^hsn\s*code$/i, /hsn.*sac/i]);
-    const cDesc = findColumnIndex(h, [/description/i]);
-    const cUqc = findColumnIndex(h, [/^uqc$/i, /\buqc\b/i]);
-    const cQty = findColumnIndex(h, [/total\s*quantity/i]);
-    const cTotalVal = findColumnIndex(h, [/total\s*value/i]);
-    const cRate = findColumnIndex(h, [/^rate(?:\s*%)?$/i, /^tax\s*rate(?:\s*%)?$/i]);
-    const cTaxable = findColumnIndex(h, [/taxable\s*value/i]);
-    const cIgst = findColumnIndex(h, [/integrated\s*tax/i]);
-    const cCgst = findColumnIndex(h, [/central\s*tax/i]);
-    const cSgst = findColumnIndex(h, [/state.*ut\s*tax/i, /state\s*tax/i]);
-    const cCess = findColumnIndex(h, [/\bcess\b/i]);
-
-    patches.push({
-      sheetName: hsnMeta.sheetName,
-      headerRow: hsnMeta.headerRow,
-      rows: prepared.hsnRows.map((r) => [
-        [cHsn, r.hsn],
-        [cDesc, r.description],
-        [cUqc, r.uqc],
-        [cQty, r.totalQuantity],
-        [cTotalVal, r.totalValue],
-        [cRate, r.rate],
-        [cTaxable, r.taxableValue],
-        [cIgst, r.igst],
-        [cCgst, r.cgst],
-        [cSgst, r.sgst],
-        [cCess, r.cess],
-      ]),
-    });
-  }
-
-  // 7. docs
-  const docsMeta = getSheetMeta('docs');
-  if (docsMeta) {
-    const h = docsMeta.headers;
-    const cNature = findColumnIndex(h, [/nature\s*of\s*document/i]);
-    const cFrom = findColumnIndex(h, [/sr\.?\s*no\.?\s*from/i]);
-    const cTo = findColumnIndex(h, [/sr\.?\s*no\.?\s*to/i]);
-    const cTotal = findColumnIndex(h, [/total\s*number/i]);
-    const cCancelled = findColumnIndex(h, [/cancelled/i]);
-
-    patches.push({
-      sheetName: docsMeta.sheetName,
-      headerRow: docsMeta.headerRow,
-      rows: prepared.docsRows.map((r) => [
-        [cNature, r.natureOfDocument],
-        [cFrom, r.srNoFrom],
-        [cTo, r.srNoTo],
-        [cTotal, r.totalNumber],
-        [cCancelled, r.cancelled],
-      ]),
-    });
-  }
-
-  if (patches.length !== 7) {
+  if (patches.length === 0) {
     throw new Error(
-      `Active GSTR-1 template metadata is incomplete (expected 7 supported worksheets, found ${patches.length}). Ask Master Admin to re-upload and activate the official template.`
+      `Active GSTR-1 template "${template.filename}" (${template.version}) has no worksheets configured to populate or clear.`
     );
   }
 
@@ -1252,6 +1535,7 @@ export async function generateAndSaveGstr1Excel(params: {
   filename: string;
   storedFilePath: string;
   prepared: Gstr1PreparedData;
+  mappingSnapshot: Gstr1TemplateMappingConfig;
 }> {
   const prepared = previewAndValidateGstr1({
     client: params.client,
@@ -1267,6 +1551,10 @@ export async function generateAndSaveGstr1Excel(params: {
     throw new Error(firstMsg);
   }
 
+  const resolvedMapping =
+    prepared.resolvedMappingConfig ?? normalizeLegacyTemplateToMappingConfig(params.activeTemplate);
+  const mappingSnapshot: Gstr1TemplateMappingConfig = JSON.parse(JSON.stringify(resolvedMapping));
+
   const templateBuffer = await readGstr1TemplateFile(
     params.activeTemplate.storedFilePath,
     `"${params.activeTemplate.filename}" ${params.activeTemplate.version}`
@@ -1278,7 +1566,8 @@ export async function generateAndSaveGstr1Excel(params: {
   });
 
   const exportId = crypto.randomUUID();
-  const safeClient = params.client.name.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 32) || 'Client';
+  const safeClient =
+    params.client.name.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 32) || 'Client';
   const safePeriod = params.returnPeriod.replace(/[^a-zA-Z0-9-]+/g, '_');
   const safeFy = params.financialYear.replace(/[^a-zA-Z0-9-]+/g, '_');
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
@@ -1288,12 +1577,20 @@ export async function generateAndSaveGstr1Excel(params: {
   const clientExportDir = resolveSafeStoragePath(EXPORTS_DIR, params.client.id);
   await fs.mkdir(clientExportDir, { recursive: true });
   const fullPath = resolveSafeStoragePath(clientExportDir, storedFilename);
-  await fs.writeFile(fullPath, outputBuffer);
+  const tmpPath = `${fullPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await fs.writeFile(tmpPath, outputBuffer);
+    await fs.rename(tmpPath, fullPath);
+  } catch (err) {
+    await fs.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
 
   return {
     exportId,
     filename,
     storedFilePath: path.relative(EXPORTS_DIR, fullPath),
     prepared,
+    mappingSnapshot,
   };
 }

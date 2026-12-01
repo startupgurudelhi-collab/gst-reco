@@ -45,6 +45,7 @@ class MockPersistentPgPool implements PgPoolLike {
   };
   executedStatements: string[] = [];
   failSelect1 = false;
+  failNextGstr1TemplateInsert = false;
 
   async query<T = Record<string, unknown>>(
     text: string,
@@ -306,29 +307,65 @@ class MockPersistentPgPool implements PgPoolLike {
       return { rows: [] };
     }
     if (/^INSERT INTO gstr1_templates /i.test(norm)) {
+      if (this.failNextGstr1TemplateInsert) {
+        this.failNextGstr1TemplateInsert = false;
+        throw new Error('simulated PostgreSQL failure during gstr1_templates insert');
+      }
       const [
         id, filename, version, stored_file_path, file_size_bytes, status,
-        validated_sheets, validation_summary, uploaded_by, uploaded_at, activated_at, deactivated_at,
+        validated_sheets, validation_summary,
+        schema_version, structure_fingerprint, discovered_schema, mapping_config,
+        compatibility_report, compared_against_template_id, mapping_updated_by, mapping_updated_at,
+        uploaded_by, uploaded_at, activated_at, deactivated_at,
       ] = values;
+      assert.ok(
+        status === 'draft' || status === 'active' || status === 'inactive',
+        `gstr1_templates.status must match Migration 005 check constraint, got "${String(status)}"`
+      );
+      const existing = this.gstr1Templates.get(String(id));
+      // Mirror Phase 4 ON CONFLICT (id) DO UPDATE: original binary binding stays immutable
       this.gstr1Templates.set(String(id), {
-        id, filename, version, stored_file_path, file_size_bytes, status,
+        id,
+        filename,
+        version,
+        stored_file_path: existing ? existing.stored_file_path : stored_file_path,
+        file_size_bytes: existing ? existing.file_size_bytes : file_size_bytes,
+        status,
         validated_sheets: JSON.parse(String(validated_sheets)),
         validation_summary: JSON.parse(String(validation_summary)),
-        uploaded_by, uploaded_at, activated_at, deactivated_at,
+        schema_version,
+        structure_fingerprint,
+        discovered_schema: discovered_schema ? JSON.parse(String(discovered_schema)) : null,
+        mapping_config: mapping_config ? JSON.parse(String(mapping_config)) : null,
+        compatibility_report: compatibility_report ? JSON.parse(String(compatibility_report)) : null,
+        compared_against_template_id,
+        mapping_updated_by,
+        mapping_updated_at,
+        uploaded_by: existing ? existing.uploaded_by : uploaded_by,
+        uploaded_at: existing ? existing.uploaded_at : uploaded_at,
+        activated_at,
+        deactivated_at,
       });
       return { rows: [] };
     }
     if (/^INSERT INTO gstr1_exports /i.test(norm)) {
+      assert.ok(
+        /ON CONFLICT \(id\) DO NOTHING/i.test(norm),
+        'gstr1_exports INSERT must enforce ON CONFLICT (id) DO NOTHING for historical immutability'
+      );
       const [
         id, client_id, financial_year, return_period, template_id, template_version,
-        filename, stored_file_path, summary, generated_by, created_at,
+        filename, stored_file_path, summary, mapping_snapshot, generated_by, created_at,
       ] = values;
-      this.gstr1Exports.set(String(id), {
-        id, client_id, financial_year, return_period, template_id, template_version,
-        filename, stored_file_path,
-        summary: JSON.parse(String(summary)),
-        generated_by, created_at,
-      });
+      if (!this.gstr1Exports.has(String(id))) {
+        this.gstr1Exports.set(String(id), {
+          id, client_id, financial_year, return_period, template_id, template_version,
+          filename, stored_file_path,
+          summary: JSON.parse(String(summary)),
+          mapping_snapshot: mapping_snapshot ? JSON.parse(String(mapping_snapshot)) : null,
+          generated_by, created_at,
+        });
+      }
       return { rows: [] };
     }
     if (/^INSERT INTO app_settings /i.test(norm)) {
@@ -488,6 +525,8 @@ async function runPersistenceTests() {
     assert.ok(mockPg.migrations.has('001_initial_schema.sql'));
     assert.ok(mockPg.migrations.has('002_persistence_hardening.sql'));
     assert.ok(mockPg.migrations.has('003_gstr1_preparation.sql'));
+    assert.ok(mockPg.migrations.has('004_tax_resolution_and_chunk_progress.sql'));
+    assert.ok(mockPg.migrations.has('005_gstr1_dynamic_template_engine.sql'));
 
     await auth.syncEnvSuperAdminIfConfigured();
 
@@ -842,6 +881,676 @@ async function runPersistenceTests() {
       headers: { Authorization: `Bearer ${staffSession.token}` },
     });
     assert.equal(staffBlocked.status, 403);
+
+    // Scenario I (Phase 4): Dynamic GSTR-1 Persistence Hardening, Immutability, Rollback & Recovery Verification
+    const sha256 = (buf: Buffer | ArrayBuffer): string =>
+      crypto.createHash('sha256').update(Buffer.isBuffer(buf) ? buf : Buffer.from(buf)).digest('hex');
+
+    // I.1 Verify Migration 005 SQL file is additive, idempotent, and defines every required column/constraint
+    const mig005Sql = await fs.readFile(
+      path.resolve(process.cwd(), 'migrations/005_gstr1_dynamic_template_engine.sql'),
+      'utf8'
+    );
+    assert.ok(!/\bDROP\s+TABLE\b/i.test(mig005Sql), 'Migration 005 must never drop tables');
+    assert.ok(!/\bTRUNCATE\b/i.test(mig005Sql), 'Migration 005 must never truncate tables');
+    for (const requiredFragment of [
+      "CHECK (status IN ('draft', 'active', 'inactive'))",
+      'ADD COLUMN IF NOT EXISTS schema_version',
+      'ADD COLUMN IF NOT EXISTS structure_fingerprint',
+      'ADD COLUMN IF NOT EXISTS discovered_schema JSONB',
+      'ADD COLUMN IF NOT EXISTS mapping_config JSONB',
+      'ADD COLUMN IF NOT EXISTS compatibility_report JSONB',
+      'ADD COLUMN IF NOT EXISTS compared_against_template_id UUID',
+      'ADD COLUMN IF NOT EXISTS mapping_updated_by UUID',
+      'ADD COLUMN IF NOT EXISTS mapping_updated_at TIMESTAMPTZ',
+      'ADD COLUMN IF NOT EXISTS mapping_snapshot JSONB',
+      'idx_gstr1_templates_fingerprint',
+    ]) {
+      assert.ok(
+        mig005Sql.includes(requiredFragment),
+        `Migration 005 must contain: ${requiredFragment}`
+      );
+    }
+
+    const buildQuickTemplateBuf = async (mode: 'single' | 'split'): Promise<Buffer> => {
+      const wb = new ExcelJS.Workbook();
+      wb.addWorksheet('b2b,sez,de').getRow(4).values = [
+        'GSTIN/UIN of Recipient', 'Receiver Name', 'Invoice Number', 'Invoice date',
+        'Invoice Value', 'Place Of Supply', 'Reverse Charge', 'Invoice Type',
+        'Rate', 'Taxable Value', 'Cess Amount',
+      ];
+      wb.addWorksheet('b2cl').getRow(4).values = [
+        'Invoice Number', 'Invoice date', 'Invoice Value', 'Place Of Supply',
+        'Rate', 'Taxable Value', 'Cess Amount',
+      ];
+      wb.addWorksheet('b2cs').getRow(4).values = [
+        'Type', 'Place Of Supply', 'Rate', 'Taxable Value', 'Cess Amount',
+      ];
+      wb.addWorksheet('cdnr').getRow(4).values = [
+        'GSTIN/UIN of Recipient', 'Note Number', 'Note Date', 'Note Type',
+        'Place Of Supply', 'Note Value', 'Rate', 'Taxable Value', 'Cess Amount',
+      ];
+      wb.addWorksheet('cdnur').getRow(4).values = [
+        'UR Type', 'Note Number', 'Note Date', 'Note Type',
+        'Place Of Supply', 'Note Value', 'Rate', 'Taxable Value', 'Cess Amount',
+      ];
+      const hsnHeaders = [
+        'HSN', 'Description', 'UQC', 'Total Quantity', 'Total Value',
+        'Rate', 'Taxable Value', 'Integrated Tax Amount', 'Central Tax Amount',
+        'State/UT Tax Amount', 'Cess Amount',
+      ];
+      if (mode === 'single') {
+        wb.addWorksheet('hsn').getRow(4).values = hsnHeaders;
+      } else {
+        wb.addWorksheet('hsn(b2b)').getRow(4).values = hsnHeaders;
+        wb.addWorksheet('hsn(b2c)').getRow(4).values = hsnHeaders;
+        const extraUnk = wb.addWorksheet('future_schedule_x');
+        extraUnk.getRow(4).values = ['Field 1', 'Field 2'];
+        extraUnk.getRow(5).values = ['Sample', 10];
+      }
+      wb.addWorksheet('docs').getRow(4).values = [
+        'Nature of Document', 'Sr. No. From', 'Sr. No. To', 'Total Number', 'Cancelled',
+      ];
+      return Buffer.from(await wb.xlsx.writeBuffer());
+    };
+
+    const pgV20Buf = await buildQuickTemplateBuf('single');
+    const pgV22Buf = await buildQuickTemplateBuf('split');
+    const pgV20Sha = sha256(pgV20Buf);
+    const pgV22Sha = sha256(pgV22Buf);
+
+    // I.2 Seed a pre-Migration-005 legacy V2.0 template record (schema_version=1, null discovered_schema/mapping_config)
+    // and verify zero corruption or data loss after restart
+    const legacyTplId = crypto.randomUUID();
+    const legacyTplRel = `${legacyTplId}_legacy_v20.xlsx`;
+    await fs.mkdir(storage.TEMPLATES_DIR, { recursive: true });
+    await fs.writeFile(
+      storage.resolveSafeStoragePath(storage.TEMPLATES_DIR, legacyTplRel),
+      pgV20Buf
+    );
+    mockPg.gstr1Templates.set(legacyTplId, {
+      id: legacyTplId,
+      filename: 'GSTR1_Legacy_PreMig005.xlsx',
+      version: 'V2.0-legacy',
+      stored_file_path: legacyTplRel,
+      file_size_bytes: pgV20Buf.length,
+      status: 'inactive',
+      validated_sheets: ['b2b,sez,de', 'b2cl', 'b2cs', 'cdnr', 'cdnur', 'hsn', 'docs'],
+      validation_summary: {
+        allSheetNames: ['b2b,sez,de', 'b2cl', 'b2cs', 'cdnr', 'cdnur', 'hsn', 'docs'],
+        warnings: [],
+      },
+      schema_version: 1,
+      structure_fingerprint: null,
+      discovered_schema: null,
+      mapping_config: null,
+      compatibility_report: null,
+      compared_against_template_id: null,
+      mapping_updated_by: null,
+      mapping_updated_at: null,
+      uploaded_by: adminSession3.user.id,
+      uploaded_at: nowIso,
+      activated_at: null,
+      deactivated_at: nowIso,
+    });
+    await storage.resetStorageRuntimeStateForTesting();
+    storage.setPgPoolForTesting(mockPg);
+    await storage.initializeStorage();
+    const hydratedAfterLegacy = await storage.readDb();
+    const legacyHydrated = hydratedAfterLegacy.gstr1Templates?.find((t) => t.id === legacyTplId);
+    assert.ok(legacyHydrated, 'Legacy pre-Migration-005 V2.0 record must survive hydration');
+    assert.equal(legacyHydrated.schemaVersion, 1);
+    assert.equal(legacyHydrated.discoveredSchema, undefined);
+    assert.equal(legacyHydrated.mappingConfig, undefined);
+    assert.deepEqual(legacyHydrated.validatedSheets, [
+      'b2b,sez,de', 'b2cl', 'b2cs', 'cdnr', 'cdnur', 'hsn', 'docs',
+    ]);
+
+    // I.3 Add a verified B2C sales invoice alongside PERSIST-001 (B2B) on client1
+    // so both V2.0 single-HSN and V2.2 split-HSN exports contain real B2B + B2C data
+    const b2cInvId = crypto.randomUUID();
+    await storage.updateDb((state) => {
+      state.invoices.push({
+        id: b2cInvId,
+        batchId,
+        clientId: client1.id,
+        category: 'sales',
+        financialYear: '2026-27',
+        returnPeriod: '10/2026',
+        pageStart: 2,
+        pageEnd: 2,
+        docType: 'Invoice',
+        invoiceNumber: 'PERSIST-B2C-002',
+        normalizedInvoiceNo: 'PERSISTB2C002',
+        invoiceDate: '2026-10-12',
+        supplierName: 'PERSISTENCE TEST CORP',
+        supplierGstin: '07DRCPS8617F2ZH',
+        receiverName: 'WALK-IN CUSTOMER',
+        receiverGstin: '',
+        shipToName: 'WALK-IN CUSTOMER',
+        shipToGstin: '',
+        placeOfSupply: '07',
+        taxTreatment: 'intra',
+        reverseCharge: false,
+        additionalCharges: '0.00',
+        discountTotal: '0.00',
+        roundOff: '0.00',
+        aiTaxableTotal: '5000.00',
+        aiCgstTotal: '450.00',
+        aiSgstTotal: '450.00',
+        aiIgstTotal: '0.00',
+        aiCessTotal: '0.00',
+        aiInvoiceTotal: '5900.00',
+        computedTaxableTotal: '5000.00',
+        computedCgstTotal: '450.00',
+        computedSgstTotal: '450.00',
+        computedIgstTotal: '0.00',
+        computedCessTotal: '0.00',
+        computedInvoiceTotal: '5900.00',
+        items: [
+          {
+            id: crypto.randomUUID(),
+            slNo: 1,
+            description: 'Retail Service',
+            hsnCode: '998314',
+            quantity: '2',
+            units: 'NOS',
+            rate: '2500.00',
+            discount: '0.00',
+            taxableValue: '5000.00',
+            gstRate: '18',
+            cgstRate: '9',
+            cgstAmount: '450.00',
+            sgstRate: '9',
+            sgstAmount: '450.00',
+            igstRate: '0',
+            igstAmount: '0.00',
+            cessAmount: '0.00',
+            lineTotal: '5900.00',
+          },
+        ],
+        validationIssues: [],
+        reviewStatus: 'Verified',
+        humanVerified: true,
+        verifiedBy: adminSession3.user.id,
+        verifiedAt: nowIso,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    });
+
+    // I.4 Upload V2.0 (draft) -> Activate V2.0 -> Generate V2.0 Export (single HSN)
+    const pgV20Form = new FormData();
+    pgV20Form.append(
+      'file',
+      new Blob([new Uint8Array(pgV20Buf)], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      'GSTR1_V2.0_Persist.xlsx'
+    );
+    pgV20Form.append('version', 'V2.0');
+    const pgV20Upload = await fetch(`${boot2.baseUrl}/api/admin/gstr1/templates/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminSession3.token}` },
+      body: pgV20Form,
+    });
+    assert.equal(pgV20Upload.status, 201);
+    const { template: pgTplV20 } = (await pgV20Upload.json()) as {
+      template: { id: string; status: string; storedFilePath: string };
+    };
+    assert.equal(pgTplV20.status, 'draft');
+
+    const pgV20Act = await fetch(
+      `${boot2.baseUrl}/api/admin/gstr1/templates/${pgTplV20.id}/activate`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminSession3.token}` },
+      }
+    );
+    assert.equal(pgV20Act.status, 200);
+    assert.equal(
+      (await storage.readDb()).gstr1Templates?.filter((t) => t.status === 'active').length,
+      1,
+      'Single-active invariant must hold after V2.0 activation'
+    );
+
+    // Generate V2.0 Export (single-HSN)
+    const expV20Res = await fetch(`${boot2.baseUrl}/api/clients/${client1.id}/gstr1/export`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminSession3.token}`,
+      },
+      body: JSON.stringify({ financialYear: '2026-27', returnPeriod: '10/2026' }),
+    });
+    assert.equal(expV20Res.status, 201);
+    const { exportRecord: expV20 } = (await expV20Res.json()) as {
+      exportRecord: {
+        id: string;
+        templateVersion: string;
+        filename: string;
+        mappingSnapshot?: { hsnMode: string; templateVersion: string; sheets: unknown[] };
+      };
+    };
+    assert.equal(expV20.templateVersion, 'V2.0');
+    assert.equal(expV20.mappingSnapshot?.hsnMode, 'single');
+    const expV20DlBefore = await fetch(
+      `${boot2.baseUrl}/api/clients/${client1.id}/gstr1/exports/${expV20.id}/download`,
+      { headers: { Authorization: `Bearer ${adminSession3.token}` } }
+    );
+    assert.equal(expV20DlBefore.status, 200);
+    const expV20ShaBefore = sha256(await expV20DlBefore.arrayBuffer());
+
+    // Upload V2.2 draft -> compares against active V2.0 -> acknowledge unknown sheet -> save -> activate -> V2.2 Export -> rollback to V2.0
+    const pgV22Form = new FormData();
+    pgV22Form.append(
+      'file',
+      new Blob([new Uint8Array(pgV22Buf)], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      'GSTR1_V2.2_Persist.xlsx'
+    );
+    pgV22Form.append('version', 'V2.2');
+    const pgV22Upload = await fetch(`${boot2.baseUrl}/api/admin/gstr1/templates/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminSession3.token}` },
+      body: pgV22Form,
+    });
+    assert.equal(pgV22Upload.status, 201);
+    const pgV22UploadJson = (await pgV22Upload.json()) as {
+      template: {
+        id: string;
+        status: string;
+        mappingConfig: {
+          hsnMode: string;
+          sheets: Array<{ sheetName: string; acknowledgedByAdmin?: boolean }>;
+        };
+        compatibilityReport: { comparedAgainstVersion?: string; hsnModeAfter: string };
+      };
+    };
+    const pgTplV22 = pgV22UploadJson.template;
+    assert.equal(pgTplV22.status, 'draft');
+    assert.equal(pgTplV22.compatibilityReport.comparedAgainstVersion, 'V2.0');
+    assert.equal(pgTplV22.compatibilityReport.hsnModeAfter, 'split');
+
+    const pgV22MappingUpdated = JSON.parse(JSON.stringify(pgTplV22.mappingConfig));
+    const pgUnkSheet = pgV22MappingUpdated.sheets.find(
+      (s: { sheetName: string }) => s.sheetName === 'future_schedule_x'
+    );
+    pgUnkSheet.acknowledgedByAdmin = true;
+
+    const pgSaveMapRes = await fetch(
+      `${boot2.baseUrl}/api/admin/gstr1/templates/${pgTplV22.id}/mapping`,
+      {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminSession3.token}`,
+        },
+        body: JSON.stringify({ mappingConfig: pgV22MappingUpdated }),
+      }
+    );
+    assert.equal(pgSaveMapRes.status, 200);
+
+    // Activate V2.2 (V2.0 -> inactive)
+    assert.equal(
+      (
+        await fetch(`${boot2.baseUrl}/api/admin/gstr1/templates/${pgTplV22.id}/activate`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminSession3.token}` },
+        })
+      ).status,
+      200
+    );
+    assert.equal(
+      (await storage.readDb()).gstr1Templates?.filter((t) => t.status === 'active').length,
+      1,
+      'Single-active invariant must hold after V2.2 activation'
+    );
+
+    // Generate V2.2 Export (split-HSN)
+    const expV22Res = await fetch(`${boot2.baseUrl}/api/clients/${client1.id}/gstr1/export`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminSession3.token}`,
+      },
+      body: JSON.stringify({ financialYear: '2026-27', returnPeriod: '10/2026' }),
+    });
+    assert.equal(expV22Res.status, 201);
+    const { exportRecord: expV22 } = (await expV22Res.json()) as {
+      exportRecord: {
+        id: string;
+        templateVersion: string;
+        filename: string;
+        mappingSnapshot?: { hsnMode: string; templateVersion: string; sheets: unknown[] };
+      };
+    };
+    assert.equal(expV22.templateVersion, 'V2.2');
+    assert.equal(expV22.mappingSnapshot?.hsnMode, 'split');
+    const expV22DlBefore = await fetch(
+      `${boot2.baseUrl}/api/clients/${client1.id}/gstr1/exports/${expV22.id}/download`,
+      { headers: { Authorization: `Bearer ${adminSession3.token}` } }
+    );
+    assert.equal(expV22DlBefore.status, 200);
+    const expV22ShaBefore = sha256(await expV22DlBefore.arrayBuffer());
+
+    // Rollback to V2.0 (V2.2 -> inactive, V2.0 -> active)
+    assert.equal(
+      (
+        await fetch(`${boot2.baseUrl}/api/admin/gstr1/templates/${pgTplV20.id}/activate`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminSession3.token}` },
+        })
+      ).status,
+      200
+    );
+    assert.equal(
+      (await storage.readDb()).gstr1Templates?.filter((t) => t.status === 'active').length,
+      1,
+      'Single-active invariant must hold after rollback to V2.0'
+    );
+
+    // I.5 Simulate a fresh PG hydrate (Boot #3) and verify all Migration 005 metadata,
+    // template binaries (SHA-256), historical exports, and frozen mappingSnapshots survive!
+    await storage.resetStorageRuntimeStateForTesting();
+    storage.setPgPoolForTesting(mockPg);
+    const diag3 = await storage.initializeStorage();
+    assert.equal(diag3.appliedMigrations.length, 0, 'Migration 005 must remain idempotent on restart');
+
+    const persistedTplsRes = await fetch(`${boot2.baseUrl}/api/admin/gstr1/templates`, {
+      headers: { Authorization: `Bearer ${adminSession3.token}` },
+    });
+    assert.equal(persistedTplsRes.status, 200);
+    const { templates: persistedTpls } = (await persistedTplsRes.json()) as {
+      templates: Array<{
+        id: string;
+        version: string;
+        status: string;
+        schemaVersion?: number;
+        structureFingerprint?: string;
+        discoveredSchema?: { sheetCount: number };
+        mappingConfig?: { hsnMode: string; acknowledgedUnmappedSheets: string[] };
+        compatibilityReport?: { comparedAgainstVersion?: string };
+        mappingUpdatedBy?: string;
+        mappingUpdatedAt?: string;
+        activatedAt?: string;
+        deactivatedAt?: string;
+        validatedSheets?: string[];
+      }>;
+    };
+    assert.equal(
+      persistedTpls.filter((t) => t.status === 'active').length,
+      1,
+      'Exactly one template must remain active after restart'
+    );
+    const pV20 = persistedTpls.find((t) => t.id === pgTplV20.id)!;
+    const pV22 = persistedTpls.find((t) => t.id === pgTplV22.id)!;
+    const pLegacy = persistedTpls.find((t) => t.id === legacyTplId)!;
+    assert.equal(pV20.status, 'active');
+    assert.equal(pV20.mappingConfig?.hsnMode, 'single');
+    assert.ok(pV20.activatedAt);
+    assert.equal(pV22.status, 'inactive');
+    assert.equal(pV22.schemaVersion, 2);
+    assert.ok(pV22.structureFingerprint);
+    assert.equal(pV22.discoveredSchema?.sheetCount, 9);
+    assert.equal(pV22.mappingConfig?.hsnMode, 'split');
+    assert.deepEqual(pV22.mappingConfig?.acknowledgedUnmappedSheets, ['future_schedule_x']);
+    assert.equal(pV22.compatibilityReport?.comparedAgainstVersion, 'V2.0');
+    assert.equal(pV22.mappingUpdatedBy, adminSession3.user.id);
+    assert.ok(pV22.mappingUpdatedAt);
+    assert.ok(pV22.deactivatedAt);
+    assert.equal(pLegacy.status, 'inactive');
+    assert.equal(pLegacy.schemaVersion, 1);
+    assert.equal(pLegacy.validatedSheets?.length, 7);
+
+    // Verify original template binaries for BOTH V2.0 and V2.2 match exact SHA-256 after restart
+    const tplV20DlRes = await fetch(
+      `${boot2.baseUrl}/api/admin/gstr1/templates/${pgTplV20.id}/download`,
+      { headers: { Authorization: `Bearer ${adminSession3.token}` } }
+    );
+    assert.equal(tplV20DlRes.status, 200);
+    assert.equal(
+      sha256(await tplV20DlRes.arrayBuffer()),
+      pgV20Sha,
+      'V2.0 template binary SHA-256 must match original upload after restart'
+    );
+
+    const tplV22DlRes = await fetch(
+      `${boot2.baseUrl}/api/admin/gstr1/templates/${pgTplV22.id}/download`,
+      { headers: { Authorization: `Bearer ${adminSession3.token}` } }
+    );
+    assert.equal(tplV22DlRes.status, 200);
+    assert.equal(
+      sha256(await tplV22DlRes.arrayBuffer()),
+      pgV22Sha,
+      'V2.2 template binary SHA-256 must match original upload after restart'
+    );
+
+    // Verify historical exports list preserves BOTH exports + frozen mappingSnapshots after restart
+    const histExpRes = await fetch(
+      `${boot2.baseUrl}/api/clients/${client1.id}/gstr1/exports`,
+      { headers: { Authorization: `Bearer ${adminSession3.token}` } }
+    );
+    assert.equal(histExpRes.status, 200);
+    const { exports: persistedGstr1Exports } = (await histExpRes.json()) as {
+      exports: Array<{
+        id: string;
+        templateVersion: string;
+        filename: string;
+        mappingSnapshot?: { hsnMode: string; templateVersion: string; sheets: unknown[] };
+      }>;
+    };
+    const pExpV20 = persistedGstr1Exports.find((e) => e.id === expV20.id)!;
+    const pExpV22 = persistedGstr1Exports.find((e) => e.id === expV22.id)!;
+    assert.ok(pExpV20 && pExpV22, 'Both historical V2.0 and V2.2 exports must persist across restart');
+    assert.equal(pExpV20.templateVersion, 'V2.0');
+    assert.equal(pExpV20.mappingSnapshot?.hsnMode, 'single');
+    assert.equal(pExpV22.templateVersion, 'V2.2');
+    assert.equal(pExpV22.mappingSnapshot?.hsnMode, 'split');
+
+    // Verify BOTH historical export binaries remain downloadable with exact SHA-256 & intact worksheets
+    const expV20DlAfter = await fetch(
+      `${boot2.baseUrl}/api/clients/${client1.id}/gstr1/exports/${expV20.id}/download`,
+      { headers: { Authorization: `Bearer ${adminSession3.token}` } }
+    );
+    assert.equal(expV20DlAfter.status, 200);
+    const expV20BufAfter = Buffer.from(await expV20DlAfter.arrayBuffer());
+    assert.equal(sha256(expV20BufAfter), expV20ShaBefore);
+    const wbV20Check = new ExcelJS.Workbook();
+    await wbV20Check.xlsx.load(expV20BufAfter as unknown as Parameters<typeof wbV20Check.xlsx.load>[0]);
+    assert.ok(wbV20Check.getWorksheet('hsn'), 'Historical V2.0 export must still contain single hsn sheet');
+
+    const expV22DlAfter = await fetch(
+      `${boot2.baseUrl}/api/clients/${client1.id}/gstr1/exports/${expV22.id}/download`,
+      { headers: { Authorization: `Bearer ${adminSession3.token}` } }
+    );
+    assert.equal(expV22DlAfter.status, 200);
+    const expV22BufAfter = Buffer.from(await expV22DlAfter.arrayBuffer());
+    assert.equal(sha256(expV22BufAfter), expV22ShaBefore);
+    const wbV22Check = new ExcelJS.Workbook();
+    await wbV22Check.xlsx.load(expV22BufAfter as unknown as Parameters<typeof wbV22Check.xlsx.load>[0]);
+    assert.ok(wbV22Check.getWorksheet('hsn(b2b)'), 'Historical V2.2 export must still contain hsn(b2b)');
+    assert.ok(wbV22Check.getWorksheet('hsn(b2c)'), 'Historical V2.2 export must still contain hsn(b2c)');
+
+    // I.6 Historical export & template binary-path immutability at PostgreSQL layer
+    const origExpV20Filename = pExpV20.filename;
+    const origTplV20Path = pgTplV20.storedFilePath;
+    await storage.updateDb((state) => {
+      const targetExp = state.gstr1Exports?.find((e) => e.id === expV20.id);
+      if (targetExp) {
+        targetExp.templateVersion = 'TAMPERED';
+        targetExp.filename = 'tampered.xlsx';
+        if (targetExp.mappingSnapshot) {
+          targetExp.mappingSnapshot.hsnMode = 'split';
+        }
+      }
+      const targetTpl = state.gstr1Templates?.find((t) => t.id === pgTplV20.id);
+      if (targetTpl) {
+        targetTpl.storedFilePath = 'tampered_path.xlsx';
+      }
+    });
+    // Re-hydrate from PG: immutable fields MUST remain untouched!
+    await storage.resetStorageRuntimeStateForTesting();
+    storage.setPgPoolForTesting(mockPg);
+    await storage.initializeStorage();
+    const afterTamperDb = await storage.readDb();
+    const immutableExp = afterTamperDb.gstr1Exports?.find((e) => e.id === expV20.id)!;
+    assert.equal(immutableExp.templateVersion, 'V2.0', 'Historical gstr1_exports row must be immutable in PG');
+    assert.equal(immutableExp.filename, origExpV20Filename);
+    assert.equal(immutableExp.mappingSnapshot?.hsnMode, 'single');
+    const immutableTpl = afterTamperDb.gstr1Templates?.find((t) => t.id === pgTplV20.id)!;
+    assert.equal(
+      immutableTpl.storedFilePath,
+      origTplV20Path,
+      'Original template storedFilePath binding must remain immutable in PG'
+    );
+
+    // I.7 Interrupted Upload & Incomplete Draft Recovery
+    // (a) Stale .tmp cleanup removes orphaned temp files without touching committed .xlsx binaries
+    const { cleanupStaleGstr1TempFiles } = await import('../src/server/gstr1Template.ts');
+    const staleTplTmp = path.join(storage.TEMPLATES_DIR, 'interrupted_upload.xlsx.9999.tmp');
+    const staleExpDir = storage.resolveSafeStoragePath(storage.EXPORTS_DIR, client1.id);
+    await fs.mkdir(staleExpDir, { recursive: true });
+    const staleExpTmp = path.join(staleExpDir, 'interrupted_export.xlsx.9999.tmp');
+    await fs.writeFile(staleTplTmp, Buffer.from('partial-upload'));
+    await fs.writeFile(staleExpTmp, Buffer.from('partial-export'));
+    const cleanedPaths = await cleanupStaleGstr1TempFiles();
+    assert.ok(cleanedPaths.length >= 2, `Expected at least 2 stale .tmp files cleaned, got ${cleanedPaths.length}`);
+    await assert.rejects(() => fs.access(staleTplTmp));
+    await assert.rejects(() => fs.access(staleExpTmp));
+    // Committed template binary is untouched
+    const committedTplBuf = await fs.readFile(
+      storage.resolveSafeStoragePath(storage.TEMPLATES_DIR, origTplV20Path)
+    );
+    assert.equal(sha256(committedTplBuf), pgV20Sha);
+
+    // (b) Interrupted DB commit on template upload cleans up orphan .xlsx file and keeps active V2.0 intact
+    const tplFilesBeforeFail = (await fs.readdir(storage.TEMPLATES_DIR)).sort();
+    mockPg.failNextGstr1TemplateInsert = true;
+    const failForm = new FormData();
+    failForm.append(
+      'file',
+      new Blob([new Uint8Array(pgV22Buf)], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      'GSTR1_Interrupted_DB_Fail.xlsx'
+    );
+    failForm.append('version', 'V2.3-fail');
+    const failUploadRes = await fetch(`${boot2.baseUrl}/api/admin/gstr1/templates/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminSession3.token}` },
+      body: failForm,
+    });
+    assert.equal(failUploadRes.status, 500);
+    const tplFilesAfterFail = (await fs.readdir(storage.TEMPLATES_DIR)).sort();
+    assert.deepEqual(
+      tplFilesAfterFail,
+      tplFilesBeforeFail,
+      'Failed DB commit during template upload must clean up orphan .xlsx file from disk'
+    );
+    assert.equal(
+      (await storage.readDb()).gstr1Templates?.find((t) => t.status === 'active')?.id,
+      pgTplV20.id,
+      'Active V2.0 template must remain unaffected after interrupted upload'
+    );
+
+    // (c) Incomplete draft record (binary exists on disk, discoveredSchema & mappingConfig missing, validatedSheets empty)
+    const incompleteDraftId = crypto.randomUUID();
+    const incompleteDraftRel = `${incompleteDraftId}_incomplete_draft.xlsx`;
+    await fs.writeFile(
+      storage.resolveSafeStoragePath(storage.TEMPLATES_DIR, incompleteDraftRel),
+      pgV20Buf
+    );
+    await storage.updateDb((state) => {
+      state.gstr1Templates = state.gstr1Templates || [];
+      state.gstr1Templates.push({
+        id: incompleteDraftId,
+        filename: 'GSTR1_Incomplete_Draft.xlsx',
+        version: 'V2.0-incomplete',
+        storedFilePath: incompleteDraftRel,
+        fileSizeBytes: pgV20Buf.length,
+        status: 'draft',
+        validatedSheets: [],
+        validationSummary: { allSheetNames: [], warnings: [] },
+        schemaVersion: 2,
+        uploadedBy: adminSession3.user.id,
+        uploadedAt: nowIso,
+      });
+    });
+    const recoverValidateRes = await fetch(
+      `${boot2.baseUrl}/api/admin/gstr1/templates/${incompleteDraftId}/validate-mapping`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminSession3.token}`,
+        },
+        body: JSON.stringify({}),
+      }
+    );
+    assert.equal(recoverValidateRes.status, 200, 'Incomplete draft must recover cleanly via re-discovery');
+    const recoverValidateJson = (await recoverValidateRes.json()) as {
+      validation: { valid: boolean; errors: unknown[] };
+      compatibilityReport: {
+        hsnModeAfter: string;
+        newSheetCount: number;
+        readiness: string;
+        blockers: string[];
+      };
+    };
+    assert.equal(recoverValidateJson.validation.valid, true);
+    assert.equal(recoverValidateJson.validation.errors.length, 0);
+    assert.equal(recoverValidateJson.compatibilityReport.newSheetCount, 7);
+    assert.equal(recoverValidateJson.compatibilityReport.hsnModeAfter, 'single');
+    assert.equal(recoverValidateJson.compatibilityReport.blockers.length, 0);
+    assert.notEqual(recoverValidateJson.compatibilityReport.readiness, 'blocked');
+
+    // (d) Missing-binary draft record fails cleanly (400 on validate/activate, 404 on download) without disturbing active V2.0
+    const missingBinDraftId = crypto.randomUUID();
+    await storage.updateDb((state) => {
+      state.gstr1Templates = state.gstr1Templates || [];
+      state.gstr1Templates.push({
+        id: missingBinDraftId,
+        filename: 'GSTR1_Missing_Binary.xlsx',
+        version: 'V2.0-missing',
+        storedFilePath: `${missingBinDraftId}_does_not_exist.xlsx`,
+        fileSizeBytes: 1234,
+        status: 'draft',
+        validatedSheets: [],
+        validationSummary: { allSheetNames: [], warnings: [] },
+        schemaVersion: 2,
+        uploadedBy: adminSession3.user.id,
+        uploadedAt: nowIso,
+      });
+    });
+    const missingActRes = await fetch(
+      `${boot2.baseUrl}/api/admin/gstr1/templates/${missingBinDraftId}/activate`,
+      { method: 'POST', headers: { Authorization: `Bearer ${adminSession3.token}` } }
+    );
+    assert.equal(missingActRes.status, 400);
+    const missingValRes = await fetch(
+      `${boot2.baseUrl}/api/admin/gstr1/templates/${missingBinDraftId}/validate-mapping`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminSession3.token}`,
+        },
+        body: JSON.stringify({}),
+      }
+    );
+    assert.equal(missingValRes.status, 400);
+    const missingDlRes = await fetch(
+      `${boot2.baseUrl}/api/admin/gstr1/templates/${missingBinDraftId}/download`,
+      { headers: { Authorization: `Bearer ${adminSession3.token}` } }
+    );
+    assert.equal(missingDlRes.status, 404);
+    assert.equal(
+      (await storage.readDb()).gstr1Templates?.find((t) => t.status === 'active')?.id,
+      pgTplV20.id,
+      'Active V2.0 must stay active after failed missing-binary draft operations'
+    );
 
     // Scenario: Safe one-time migration from legacy store.json -> empty PostgreSQL + backup creation + no overwrite
     const legacyJsonPath = path.join(tmpRoot, 'legacy_store.json');

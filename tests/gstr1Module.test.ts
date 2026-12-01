@@ -958,7 +958,7 @@ async function runGstr1ModuleTests() {
     });
     assert.equal(staffTplUpload.status, 403, 'Staff must not upload GSTR-1 templates');
 
-    // Test 9: Invalid template upload rejected by Master Admin route with detailed validationErrors
+    // Test 9: Incomplete workbook uploads as a blocked Draft and MUST be rejected on activation with detailed validationErrors
     const badTplForm = new FormData();
     badTplForm.append(
       'file',
@@ -972,11 +972,29 @@ async function runGstr1ModuleTests() {
       headers: { Authorization: `Bearer ${admin.token}` },
       body: badTplForm,
     });
-    assert.equal(badTplRes.status, 400);
-    const badTplJson = (await badTplRes.json()) as { validationErrors?: string[] };
-    assert.ok(Array.isArray(badTplJson.validationErrors) && badTplJson.validationErrors.length >= 5);
+    assert.equal(badTplRes.status, 201, 'Valid .xlsx uploads as inspectable draft even when incomplete');
+    const badTplUploadJson = (await badTplRes.json()) as {
+      template: Gstr1TemplateRecord;
+      validation: { valid: boolean; errors: string[] };
+    };
+    assert.equal(badTplUploadJson.template.status, 'draft');
+    assert.equal(badTplUploadJson.validation.valid, false);
+    assert.ok(badTplUploadJson.validation.errors.length >= 5);
 
-    // Upload valid official GSTR-1 V2.0 template as Master Admin
+    const badActivateRes = await fetch(
+      `${baseUrl}/api/admin/gstr1/templates/${badTplUploadJson.template.id}/activate`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${admin.token}` },
+      }
+    );
+    assert.equal(badActivateRes.status, 400, 'Blocked draft template must never activate');
+    const badActivateJson = (await badActivateRes.json()) as { validationErrors?: string[] };
+    assert.ok(
+      Array.isArray(badActivateJson.validationErrors) && badActivateJson.validationErrors.length >= 5
+    );
+
+    // Upload valid official GSTR-1 V2.0 template as Master Admin (always stages as Draft first, then explicitly activate)
     const v20Form = new FormData();
     v20Form.append(
       'file',
@@ -986,14 +1004,26 @@ async function runGstr1ModuleTests() {
       'GSTR1_Excel_Workbook_Template_V2.0.xlsx'
     );
     v20Form.append('version', 'V2.0');
-    v20Form.append('activate', 'true');
+    v20Form.append('activate', 'true'); // Server MUST ignore activate=true and stage as Draft!
     const v20Res = await fetch(`${baseUrl}/api/admin/gstr1/templates/upload`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${admin.token}` },
       body: v20Form,
     });
     assert.equal(v20Res.status, 201);
-    const { template: tplV20 } = (await v20Res.json()) as { template: Gstr1TemplateRecord };
+    const { template: tplV20Draft } = (await v20Res.json()) as { template: Gstr1TemplateRecord };
+    assert.equal(tplV20Draft.status, 'draft', 'Uploaded template must always start as draft');
+    assert.equal(tplV20Draft.version, 'V2.0');
+
+    const v20ActRes = await fetch(
+      `${baseUrl}/api/admin/gstr1/templates/${tplV20Draft.id}/activate`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${admin.token}` },
+      }
+    );
+    assert.equal(v20ActRes.status, 200);
+    const { template: tplV20 } = (await v20ActRes.json()) as { template: Gstr1TemplateRecord };
     assert.equal(tplV20.status, 'active');
     assert.equal(tplV20.version, 'V2.0');
 
@@ -1562,7 +1592,7 @@ async function runGstr1ModuleTests() {
     }
 
     // -------------------------------------------------------------------------
-    // Test 10: Template version activation/deactivation & historical export preservation
+    // Test 10: Template version draft upload, explicit activation/deactivation & historical export preservation
     // -------------------------------------------------------------------------
     const v21Form = new FormData();
     v21Form.append(
@@ -1573,24 +1603,44 @@ async function runGstr1ModuleTests() {
       'GSTR1_Excel_Workbook_Template_V2.1.xlsx'
     );
     v21Form.append('version', 'V2.1');
-    v21Form.append('activate', 'true');
     const v21Res = await fetch(`${baseUrl}/api/admin/gstr1/templates/upload`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${admin.token}` },
       body: v21Form,
     });
     assert.equal(v21Res.status, 201);
-    const { template: tplV21 } = (await v21Res.json()) as { template: Gstr1TemplateRecord };
+    const { template: tplV21Draft } = (await v21Res.json()) as { template: Gstr1TemplateRecord };
+    assert.equal(tplV21Draft.status, 'draft', 'New template V2.1 must stage as draft without replacing active V2.0');
+
+    // Confirm V2.0 is STILL Active while V2.1 is in Draft!
+    const activeBeforePromote = await (
+      await fetch(`${baseUrl}/api/gstr1/active-template`, {
+        headers: { Authorization: `Bearer ${admin.token}` },
+      })
+    ).json();
+    assert.equal(activeBeforePromote.activeTemplate.id, tplV20.id);
+
+    // Explicitly activate V2.1
+    const v21ActRes = await fetch(
+      `${baseUrl}/api/admin/gstr1/templates/${tplV21Draft.id}/activate`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${admin.token}` },
+      }
+    );
+    assert.equal(v21ActRes.status, 200);
+    const { template: tplV21 } = (await v21ActRes.json()) as { template: Gstr1TemplateRecord };
     assert.equal(tplV21.status, 'active');
 
-    // Confirm V2.0 was automatically retained as inactive history
+    // Confirm V2.0 was automatically retained as inactive history alongside the blocked draft
     const listTplRes = await fetch(`${baseUrl}/api/admin/gstr1/templates`, {
       headers: { Authorization: `Bearer ${admin.token}` },
     });
     const { templates: allTpls } = (await listTplRes.json()) as { templates: Gstr1TemplateRecord[] };
-    assert.equal(allTpls.length, 2);
+    assert.equal(allTpls.length, 3);
     assert.equal(allTpls.find((t) => t.id === tplV20.id)?.status, 'inactive');
     assert.equal(allTpls.find((t) => t.id === tplV21.id)?.status, 'active');
+    assert.equal(allTpls.find((t) => t.id === badTplUploadJson.template.id)?.status, 'draft');
 
     // Generate Export #2 with V2.1
     const export2Res = await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/export`, {
@@ -1996,8 +2046,1132 @@ async function runGstr1ModuleTests() {
       assert.equal(realOutWb.worksheets.length, 21);
     }
 
+    // -------------------------------------------------------------------------
+    // PART D (Phase 1): Dynamic OOXML Workbook Introspection & Discovery
+    // Zero hardcoded worksheet counts (12, 21 V2.0-style, 32 V2.2-style, 37 V2.3-style)
+    // -------------------------------------------------------------------------
+    const {
+      discoverGstr1WorkbookSchema,
+      inspectWorksheetHeadersAtRow,
+      parseSharedStringsXml,
+    } = await import('../src/server/gstr1OoxmlPatcher.ts');
+    const {
+      findKnownUnsupportedDescriptor,
+      GSTR1_DATASET_REGISTRY,
+      GSTR1_HSN_MODE_GROUPS,
+    } = await import('../src/shared/gstr1DatasetRegistry.ts');
+
+    // D1. SharedStrings XML parser (plain <t>, rich-text <r><t>, XML entities)
+    const parsedShared = parseSharedStringsXml(
+      '<?xml version="1.0"?><sst><si><t>GSTIN/UIN &amp; Name</t></si><si><r><t>Place </t></r><r><t>Of Supply</t></r></si></sst>'
+    );
+    assert.deepEqual(parsedShared, ['GSTIN/UIN & Name', 'Place Of Supply']);
+
+    // D2. Discover 21-sheet V2.0-style workbook dynamically (without mutating buffer)
+    const official21SnapshotBefore = Buffer.from(official21Buf);
+    const discovered21 = await discoverGstr1WorkbookSchema(
+      official21Buf,
+      'GSTR1_Excel_Workbook_Template_V2.0.xlsx'
+    );
+    assert.ok(
+      official21Buf.equals(official21SnapshotBefore),
+      'Dynamic discovery must NEVER mutate the input template buffer'
+    );
+    assert.equal(discovered21.schemaVersion, 2);
+    assert.equal(discovered21.detectedVersion, 'V2.0');
+    assert.equal(discovered21.sheetCount, 21);
+    assert.equal(discovered21.sheets.length, 21);
+    assert.match(discovered21.structureFingerprint, /^[a-f0-9]{64}$/);
+    assert.equal(discovered21.hasCalcChain, true);
+    assert.equal(discovered21.hasStylesXml, true);
+
+    const discB2b21 = discovered21.sheets.find((s) => s.sheetName === 'b2b,sez,de')!;
+    assert.equal(discB2b21.visibility, 'visible');
+    assert.equal(discB2b21.detectedHeaderRow, 4);
+    assert.equal(discB2b21.headerDetectionConfidence, 'high');
+    assert.equal(discB2b21.columns.length, 13);
+    assert.equal(discB2b21.columns[1].rawHeader, "Receiver's Name");
+    assert.equal(discB2b21.sampleRowStart, 5);
+    assert.equal(discB2b21.sampleRowEnd, 8);
+    assert.equal(discB2b21.sampleRowCount, 4);
+    assert.equal(discB2b21.formulaCellCountHeader, 2);
+    assert.equal(discB2b21.formulaCellCountData, 0);
+    assert.ok(discB2b21.mergedCellRanges.includes('A1:D1'));
+    assert.equal(discB2b21.hasX14DataValidations, true);
+    assert.equal(discB2b21.x14DataValidationCount, 1);
+    assert.ok(discB2b21.x14FormulaRefs.includes('Master!$A$2:$A$38'));
+
+    const discMaster21 = discovered21.sheets.find((s) => s.sheetName === 'Master')!;
+    assert.equal(discMaster21.visibility, 'hidden');
+    assert.ok(discovered21.masterLookupPreview && Object.keys(discovered21.masterLookupPreview).length > 0);
+
+    // D3. Discover 32-sheet V2.2-style workbook (split hsn(b2b) + hsn(b2c) + eco/amendments)
+    const v22SheetNames = [
+      'Help Instructions', 'b2b,sez,de', 'b2ba', 'b2cl', 'b2cla', 'b2cs', 'b2csa',
+      'cdnr', 'cdnra', 'cdnur', 'cdnura', 'exp', 'expa', 'at', 'ata', 'atadj', 'atadja',
+      'exemp', 'hsn(b2b)', 'hsn(b2c)', 'docs', 'eco', 'ecoa', 'supeco', 'supecoa',
+      'b2b(eco)', 'b2c(eco)', 'urp2b', 'urp2c', 'b2ba(eco)', 'urp2ba', 'Master',
+    ];
+    assert.equal(v22SheetNames.length, 32);
+    const wb32 = new ExcelJS.Workbook();
+    for (const sName of v22SheetNames) {
+      const ws = wb32.addWorksheet(sName, sName === 'Master' ? { state: 'hidden' } : undefined);
+      ws.getCell('A1').value = `GSTR-1 V2.2 — ${sName}`;
+      if (sName === 'hsn(b2b)' || sName === 'hsn(b2c)') {
+        ws.mergeCells('A1:D1');
+        ws.getCell('E3').value = { formula: 'SUM(E5:E1000)', result: 100 };
+        ws.getRow(4).values = [
+          'HSN', 'Description', 'UQC', 'Total Quantity', 'Total Value',
+          'Rate', 'Taxable Value', 'Integrated Tax Amount', 'Central Tax Amount',
+          'State/UT Tax Amount', 'Cess Amount',
+        ];
+        ws.getRow(5).values = ['848180', 'Valves', 'PCS-PIECES', 5, 5900, 18, 5000, 900, 0, 0, 0];
+      } else if (sName === 'b2b,sez,de') {
+        ws.getRow(4).values = [
+          'GSTIN/UIN of Recipient', 'Receiver Name', 'Invoice Number', 'Invoice date',
+          'Invoice Value', 'Place Of Supply', 'Reverse Charge', 'Invoice Type',
+          'Rate', 'Taxable Value', 'Cess Amount',
+        ];
+        ws.getRow(5).values = ['27AAAAA0000A1Z5', 'TEST', 'INV-1', '01-Apr-2026', 1180, '27-Maharashtra', 'N', 'Regular B2B', 18, 1000, 0];
+      } else {
+        ws.getRow(4).values = ['Col A', 'Col B'];
+      }
+    }
+    const buf32 = Buffer.from(await wb32.xlsx.writeBuffer());
+    const discovered32 = await discoverGstr1WorkbookSchema(
+      buf32,
+      'GSTR1_Excel_Workbook_Template_V2.2.xlsx'
+    );
+    assert.equal(discovered32.sheetCount, 32, 'Must dynamically discover all 32 V2.2 sheets');
+    assert.equal(discovered32.detectedVersion, 'V2.2');
+    const discHsnB2b = discovered32.sheets.find((s) => s.sheetName === 'hsn(b2b)')!;
+    const discHsnB2c = discovered32.sheets.find((s) => s.sheetName === 'hsn(b2c)')!;
+    assert.ok(discHsnB2b && discHsnB2c, 'Both split HSN sheets must be discovered');
+    assert.equal(discHsnB2b.detectedHeaderRow, 4);
+    assert.equal(discHsnB2b.columns.length, 11);
+    assert.equal(discHsnB2b.sampleRowCount, 1);
+    assert.equal(discHsnB2c.detectedHeaderRow, 4);
+    assert.equal(discHsnB2c.columns.length, 11);
+    assert.equal(discovered32.sheets.find((s) => s.sheetName === 'Master')?.visibility, 'hidden');
+    assert.notEqual(
+      discovered32.structureFingerprint,
+      discovered21.structureFingerprint,
+      'Distinct workbook versions must produce distinct structure fingerprints'
+    );
+
+    // D4. Discover 12-sheet minimal workbook & 37-sheet hypothetical V2.3 with shifted Row 5 headers
+    const wb12 = new ExcelJS.Workbook();
+    for (let i = 1; i <= 12; i++) {
+      wb12.addWorksheet(`Sheet_${i}`).getRow(4).values = ['HSN', 'Description', 'Taxable Value'];
+    }
+    const discovered12 = await discoverGstr1WorkbookSchema(
+      Buffer.from(await wb12.xlsx.writeBuffer()),
+      'Minimal_12_Sheet.xlsx'
+    );
+    assert.equal(discovered12.sheetCount, 12);
+
+    const wb37 = new ExcelJS.Workbook();
+    const shiftedSheet = wb37.addWorksheet('b2b_outward_v23');
+    shiftedSheet.mergeCells('A1:E1');
+    shiftedSheet.getCell('A1').value = 'Future V2.3 Shifted Header Banner';
+    shiftedSheet.getCell('A2').value = 'Sub-banner';
+    shiftedSheet.getCell('E4').value = { formula: 'SUM(E6:E1000)', result: 0 };
+    shiftedSheet.getRow(5).values = [
+      'GSTIN/UIN of Recipient', 'Receivers Name', 'Invoice Number', 'Invoice date',
+      'Total Inv Amt', 'Place Of Supply', 'Reverse Charge', 'Invoice Type', 'Rate', 'Taxable Value',
+    ];
+    shiftedSheet.getRow(6).values = ['09AAQFK8058G1ZQ', 'BUYER A', 'V23-001', '10-May-2026', 1180, '09-Uttar Pradesh', 'N', 'Regular B2B', 18, 1000];
+    shiftedSheet.getRow(7).values = ['09AAQFK8058G1ZQ', 'BUYER B', 'V23-002', '11-May-2026', 2360, '09-Uttar Pradesh', 'N', 'Regular B2B', 18, 2000];
+    for (let i = 2; i <= 37; i++) {
+      wb37.addWorksheet(`FutureTab_${i}`).getRow(4).values = ['Col1', 'Col2'];
+    }
+    const buf37 = Buffer.from(await wb37.xlsx.writeBuffer());
+    const discovered37 = await discoverGstr1WorkbookSchema(buf37, 'GSTR1_V2.3_Future.xlsx');
+    assert.equal(discovered37.sheetCount, 37, 'Must dynamically discover arbitrary 37-sheet workbooks');
+    const discShifted = discovered37.sheets.find((s) => s.sheetName === 'b2b_outward_v23')!;
+    assert.equal(
+      discShifted.detectedHeaderRow,
+      5,
+      'Dynamic header scorer must detect shifted Row 5 headers (not hardcoded Row 4)'
+    );
+    assert.equal(discShifted.headerDetectionConfidence, 'high');
+    assert.equal(discShifted.sampleRowStart, 6);
+    assert.equal(discShifted.sampleRowEnd, 7);
+    assert.equal(discShifted.sampleRowCount, 2);
+    assert.equal(discShifted.columns[4].rawHeader, 'Total Inv Amt');
+
+    // Verify manual header-row re-inspection helper works on arbitrary chosen row
+    const zip37 = await JSZip.loadAsync(buf37);
+    const shiftedXml = await zip37.file(discShifted.zipPath)!.async('string');
+    const ss37 = zip37.file('xl/sharedStrings.xml')
+      ? parseSharedStringsXml(await zip37.file('xl/sharedStrings.xml')!.async('string'))
+      : [];
+    const reinspectedRow6 = inspectWorksheetHeadersAtRow(shiftedXml, ss37, 6);
+    assert.equal(reinspectedRow6.columns[0].rawHeader, '09AAQFK8058G1ZQ');
+    assert.equal(reinspectedRow6.sampleRowCount, 1);
+
+    // D5. Dataset Registry & Unsupported Sheet Descriptor checks
+    assert.deepEqual(GSTR1_HSN_MODE_GROUPS.single, ['hsn_combined']);
+    assert.deepEqual(GSTR1_HSN_MODE_GROUPS.split, ['hsn_b2b', 'hsn_b2c']);
+    assert.ok(GSTR1_DATASET_REGISTRY.hsn_b2b.sheetNameAliases.some((rx) => rx.test('hsn(b2b)')));
+    assert.ok(GSTR1_DATASET_REGISTRY.hsn_b2c.sheetNameAliases.some((rx) => rx.test('hsn(b2c)')));
+    assert.equal(findKnownUnsupportedDescriptor('Master')?.category, 'reference_sheet');
+    assert.equal(findKnownUnsupportedDescriptor('Help Instructions')?.category, 'reference_sheet');
+    assert.equal(findKnownUnsupportedDescriptor('eco')?.category, 'requires_code_enhancement');
+    assert.equal(findKnownUnsupportedDescriptor('supeco')?.category, 'requires_code_enhancement');
+    assert.equal(findKnownUnsupportedDescriptor('b2ba')?.category, 'requires_code_enhancement');
+    assert.equal(findKnownUnsupportedDescriptor('exp')?.category, 'requires_code_enhancement');
+    assert.equal(findKnownUnsupportedDescriptor('table16_unknown_new'), null);
+
+    // -------------------------------------------------------------------------
+    // PART E: Phase 2 — Compatibility Reports, Draft/Active/Inactive Lifecycle,
+    // Admin Mapping Edits, Live Header-Row Override Inspection, Unmapped Sheet
+    // Acknowledgement, Validation Blockers & Safe Rollback
+    // -------------------------------------------------------------------------
+
+    // Confirm V2.0 is currently active before uploading V2.2 draft
+    const activeBeforePhase2 = await (
+      await fetch(`${baseUrl}/api/gstr1/active-template`, {
+        headers: { Authorization: `Bearer ${admin.token}` },
+      })
+    ).json();
+    assert.equal(activeBeforePhase2.activeTemplate.id, tplV20.id);
+
+    // E1. Build a 32-sheet V2.2-style workbook (split hsn(b2b) + hsn(b2c), ECO schedules,
+    //     an added column on b2b,sez,de, and a brand-new unknown sheet "table16_future" with sample rows)
+    const wbV22Phase2 = new ExcelJS.Workbook();
+    wbV22Phase2.addWorksheet('Help Instructions').getRow(2).values = [
+      'GSTR-1 Offline Utility Workbook Version 2.2',
+    ];
+    wbV22Phase2.addWorksheet('b2b,sez,de').getRow(4).values = [
+      'GSTIN/UIN of Recipient', 'Receiver Name', 'Invoice Number', 'Invoice date',
+      'Invoice Value', 'Place Of Supply', 'Reverse Charge', 'Applicable % of Tax Rate',
+      'Invoice Type', 'E-Commerce GSTIN', 'Rate', 'Taxable Value', 'Cess Amount', 'IRN Status',
+    ];
+    wbV22Phase2.addWorksheet('b2cl').getRow(4).values = [
+      'Invoice Number', 'Invoice date', 'Invoice Value', 'Place Of Supply',
+      'Applicable % of Tax Rate', 'Rate', 'Taxable Value', 'Cess Amount', 'E-Commerce GSTIN',
+    ];
+    wbV22Phase2.addWorksheet('b2cs').getRow(4).values = [
+      'Type', 'Place Of Supply', 'Applicable % of Tax Rate', 'Rate',
+      'Taxable Value', 'Cess Amount', 'E-Commerce GSTIN',
+    ];
+    wbV22Phase2.addWorksheet('cdnr').getRow(4).values = [
+      'GSTIN/UIN of Recipient', 'Receiver Name', 'Note Number', 'Note Date',
+      'Note Type', 'Place Of Supply', 'Reverse Charge', 'Note Supply Type',
+      'Note Value', 'Applicable % of Tax Rate', 'Rate', 'Taxable Value', 'Cess Amount',
+    ];
+    wbV22Phase2.addWorksheet('cdnur').getRow(4).values = [
+      'UR Type', 'Note Number', 'Note Date', 'Note Type', 'Place Of Supply',
+      'Note Value', 'Applicable % of Tax Rate', 'Rate', 'Taxable Value', 'Cess Amount',
+    ];
+    const hsnCols = [
+      'HSN', 'Description', 'UQC', 'Total Quantity', 'Total Value',
+      'Rate', 'Taxable Value', 'Integrated Tax Amount', 'Central Tax Amount',
+      'State/UT Tax Amount', 'Cess Amount',
+    ];
+    wbV22Phase2.addWorksheet('hsn(b2b)').getRow(4).values = hsnCols;
+    wbV22Phase2.addWorksheet('hsn(b2c)').getRow(4).values = hsnCols;
+    wbV22Phase2.addWorksheet('docs').getRow(4).values = [
+      'Nature of Document', 'Sr. No. From', 'Sr. No. To', 'Total Number', 'Cancelled',
+    ];
+    for (const unsup of ['b2ba', 'exp', 'at', 'exemp', 'eco', 'supeco', 'b2b(eco)']) {
+      const ws = wbV22Phase2.addWorksheet(unsup);
+      ws.getRow(4).values = ['GSTIN', 'Taxable Value'];
+      ws.getRow(5).values = ['09SAMPLE0000A1Z5', 100];
+    }
+    const unknownSheet = wbV22Phase2.addWorksheet('table16_future');
+    unknownSheet.getRow(4).values = ['Future Field A', 'Future Field B'];
+    unknownSheet.getRow(5).values = ['SAMPLE-1', 500];
+    unknownSheet.getRow(6).values = ['SAMPLE-2', 750];
+    const v22MasterWs = wbV22Phase2.addWorksheet('Master');
+    v22MasterWs.state = 'veryHidden';
+    v22MasterWs.getRow(1).values = ['POS', 'UQC'];
+    v22MasterWs.getRow(2).values = ['07-Delhi', 'NOS-NUMBERS'];
+    const v22Phase2Buf = Buffer.from(await wbV22Phase2.xlsx.writeBuffer());
+
+    // Upload V2.2 as Draft
+    const v22Form = new FormData();
+    v22Form.append(
+      'file',
+      new Blob([new Uint8Array(v22Phase2Buf)], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      'GSTR1_Excel_Workbook_Template_V2.2.xlsx'
+    );
+    v22Form.append('version', 'V2.2');
+    const v22UploadRes = await fetch(`${baseUrl}/api/admin/gstr1/templates/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}` },
+      body: v22Form,
+    });
+    assert.equal(v22UploadRes.status, 201);
+    const v22UploadJson = (await v22UploadRes.json()) as {
+      template: Gstr1TemplateRecord;
+      compatibilityReport: NonNullable<Gstr1TemplateRecord['compatibilityReport']>;
+      validation: {
+        valid: boolean;
+        errors: string[];
+        hsnMode: string;
+        unacknowledgedSheets: string[];
+      };
+    };
+
+    const tplV22 = v22UploadJson.template;
+    assert.equal(tplV22.status, 'draft', 'V2.2 must upload as Draft');
+    assert.equal(tplV22.comparedAgainstTemplateId, tplV20.id);
+    assert.equal(v22UploadJson.validation.hsnMode, 'split');
+    assert.equal(v22UploadJson.validation.valid, false, 'Unacknowledged unknown sheet must block activation');
+    assert.deepEqual(v22UploadJson.validation.unacknowledgedSheets, ['table16_future']);
+
+    // Compatibility Report assertions
+    const compatV22 = v22UploadJson.compatibilityReport;
+    assert.equal(compatV22.comparedAgainstVersion, 'V2.0');
+    assert.equal(compatV22.hsnModeBefore, 'single');
+    assert.equal(compatV22.hsnModeAfter, 'split');
+    assert.equal(compatV22.readiness, 'blocked');
+    assert.ok(
+      compatV22.renamedOrSplitSheets.some(
+        (s) =>
+          s.previousSheetName === 'hsn' &&
+          s.relatedSheetNames?.includes('hsn(b2b)') &&
+          s.relatedSheetNames?.includes('hsn(b2c)')
+      ),
+      'Compatibility report must detect V2.0 single hsn -> V2.2 split hsn(b2b) + hsn(b2c)'
+    );
+    assert.ok(
+      compatV22.addedSheets.some(
+        (s) =>
+          s.sheetName === 'table16_future' &&
+          s.classification === 'unmapped_new' &&
+          s.sampleRowCount === 2
+      ),
+      'Compatibility report must surface newly discovered unknown sheet with sample row count'
+    );
+    assert.ok(
+      compatV22.changedSheets.some(
+        (s) => s.sheetName === 'b2b,sez,de' && s.addedColumns?.includes('IRN Status')
+      ),
+      'Compatibility report must detect added column "IRN Status" on b2b,sez,de'
+    );
+    assert.ok(
+      compatV22.codeEnhancementNotices.some((n) => n.sheetName === 'eco'),
+      'Compatibility report must surface code enhancement notice for ECO schedules'
+    );
+
+    // Active template MUST still be V2.0 after V2.2 Draft upload!
+    const stillActiveV20 = await (
+      await fetch(`${baseUrl}/api/gstr1/active-template`, {
+        headers: { Authorization: `Bearer ${admin.token}` },
+      })
+    ).json();
+    assert.equal(stillActiveV20.activeTemplate.id, tplV20.id);
+
+    // Staff MUST be forbidden from all Phase 2 Master Admin mapping routes
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/admin/gstr1/templates/${tplV22.id}/validate-mapping`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+          body: JSON.stringify({}),
+        })
+      ).status,
+      403
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/admin/gstr1/templates/${tplV22.id}/re-inspect-sheet`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+          body: JSON.stringify({ sheetName: 'b2b,sez,de', headerRow: 4 }),
+        })
+      ).status,
+      403
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/admin/gstr1/templates/${tplV22.id}/mapping`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+          body: JSON.stringify({ mappingConfig: tplV22.mappingConfig }),
+        })
+      ).status,
+      403
+    );
+
+    // E2. Activation Safeguards: unacknowledged unknown sheet blocks activation; clearing unknown sheet is blocked
+    const blockedV22Act = await fetch(
+      `${baseUrl}/api/admin/gstr1/templates/${tplV22.id}/activate`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${admin.token}` },
+      }
+    );
+    assert.equal(blockedV22Act.status, 400);
+    const blockedV22Json = (await blockedV22Act.json()) as { validationErrors: string[] };
+    assert.ok(blockedV22Json.validationErrors.some((e) => /table16_future/i.test(e)));
+
+    // Attempting to auto-clear sample rows on an unknown sheet MUST fail validation
+    const unsafeUnknownConfig = JSON.parse(JSON.stringify(tplV22.mappingConfig));
+    const unkEntryUnsafe = unsafeUnknownConfig.sheets.find(
+      (s: { sheetName: string }) => s.sheetName === 'table16_future'
+    );
+    unkEntryUnsafe.sampleRowPolicy = 'clear_sample_only';
+    unkEntryUnsafe.acknowledgedByAdmin = true;
+    const unsafeValRes = await fetch(
+      `${baseUrl}/api/admin/gstr1/templates/${tplV22.id}/validate-mapping`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+        body: JSON.stringify({ mappingConfig: unsafeUnknownConfig }),
+      }
+    );
+    assert.equal(unsafeValRes.status, 200);
+    const unsafeValJson = (await unsafeValRes.json()) as {
+      validation: { valid: boolean; errors: string[] };
+    };
+    assert.equal(unsafeValJson.validation.valid, false);
+    assert.ok(unsafeValJson.validation.errors.some((e) => /preserve_untouched/i.test(e)));
+
+    // Explicitly acknowledge table16_future as preserve_untouched -> saves & passes validation -> activates!
+    const ackedV22Config = JSON.parse(JSON.stringify(tplV22.mappingConfig));
+    const unkEntrySafe = ackedV22Config.sheets.find(
+      (s: { sheetName: string }) => s.sheetName === 'table16_future'
+    );
+    unkEntrySafe.acknowledgedByAdmin = true;
+    unkEntrySafe.sampleRowPolicy = 'preserve_untouched';
+
+    const saveV22Res = await fetch(
+      `${baseUrl}/api/admin/gstr1/templates/${tplV22.id}/mapping`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+        body: JSON.stringify({ mappingConfig: ackedV22Config }),
+      }
+    );
+    assert.equal(saveV22Res.status, 200);
+    const saveV22Json = (await saveV22Res.json()) as {
+      template: Gstr1TemplateRecord;
+      validation: { valid: boolean; hsnMode: string };
+    };
+    assert.equal(saveV22Json.validation.valid, true);
+    assert.equal(saveV22Json.validation.hsnMode, 'split');
+    assert.equal(saveV22Json.template.mappingUpdatedBy, admin.user.id);
+    assert.ok(saveV22Json.template.mappingUpdatedAt);
+
+    // E3. Live Header-Row Override Inspection + Admin Remapping on Renamed/Shifted Future V2.3 Workbook
+    const wbV23Shifted = new ExcelJS.Workbook();
+    const sB2b = wbV23Shifted.addWorksheet('b2b_outward_v23');
+    sB2b.getCell('A1').value = 'Future GSTN V2.3 Shifted Table';
+    sB2b.getRow(5).values = [
+      'GSTIN/UIN of Recipient', 'Receiver Name', 'Invoice Number', 'Invoice date',
+      'Total Inv Amt', 'Place Of Supply', 'Reverse Charge', 'Invoice Type',
+      'Rate', 'Taxable Value', 'Cess Amount',
+    ];
+    sB2b.getRow(6).values = [
+      '09AAQFK8058G1ZQ', 'BUYER A', 'V23-001', '10-May-2026', 1180,
+      '09-Uttar Pradesh', 'N', 'Regular B2B', 18, 1000, 0,
+    ];
+    wbV23Shifted.addWorksheet('b2cl').getRow(4).values = [
+      'Invoice Number', 'Invoice date', 'Invoice Value', 'Place Of Supply',
+      'Rate', 'Taxable Value', 'Cess Amount',
+    ];
+    wbV23Shifted.addWorksheet('b2cs').getRow(4).values = [
+      'Type', 'Place Of Supply', 'Rate', 'Taxable Value', 'Cess Amount',
+    ];
+    wbV23Shifted.addWorksheet('cdnr').getRow(4).values = [
+      'GSTIN/UIN of Recipient', 'Note Number', 'Note Date', 'Note Type',
+      'Place Of Supply', 'Note Value', 'Rate', 'Taxable Value', 'Cess Amount',
+    ];
+    wbV23Shifted.addWorksheet('cdnur').getRow(4).values = [
+      'UR Type', 'Note Number', 'Note Date', 'Note Type',
+      'Place Of Supply', 'Note Value', 'Rate', 'Taxable Value', 'Cess Amount',
+    ];
+    wbV23Shifted.addWorksheet('hsn').getRow(4).values = hsnCols;
+    wbV23Shifted.addWorksheet('docs').getRow(4).values = [
+      'Nature of Document', 'Sr. No. From', 'Sr. No. To', 'Total Number', 'Cancelled',
+    ];
+    const v23Buf = Buffer.from(await wbV23Shifted.xlsx.writeBuffer());
+
+    const v23Form = new FormData();
+    v23Form.append(
+      'file',
+      new Blob([new Uint8Array(v23Buf)], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      'GSTR1_V2.3_Renamed.xlsx'
+    );
+    const v23UploadRes = await fetch(`${baseUrl}/api/admin/gstr1/templates/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}` },
+      body: v23Form,
+    });
+    assert.equal(v23UploadRes.status, 201);
+    const v23UploadJson = (await v23UploadRes.json()) as {
+      template: Gstr1TemplateRecord;
+      validation: { valid: boolean; errors: string[] };
+    };
+    const tplV23 = v23UploadJson.template;
+    assert.equal(v23UploadJson.validation.valid, false, 'Renamed b2b_outward_v23 must NOT be silently auto-mapped');
+    const renamedEntry = tplV23.mappingConfig!.sheets.find(
+      (s) => s.sheetName === 'b2b_outward_v23'
+    )!;
+    assert.equal(renamedEntry.classification, 'unmapped_new');
+    assert.equal(renamedEntry.datasetKey, undefined);
+    assert.equal(renamedEntry.suggestedDatasetKey, 'b2b_sez_de', 'Should provide non-binding suggestion only');
+
+    // Live Re-Inspect Row 5 via HTTP API
+    const reInspectRes = await fetch(
+      `${baseUrl}/api/admin/gstr1/templates/${tplV23.id}/re-inspect-sheet`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+        body: JSON.stringify({
+          sheetName: 'b2b_outward_v23',
+          headerRow: 5,
+          datasetKey: 'b2b_sez_de',
+        }),
+      }
+    );
+    assert.equal(reInspectRes.status, 200);
+    const reInspectJson = (await reInspectRes.json()) as {
+      headerRow: number;
+      columns: Array<{ colIndex: number; colLetter: string; rawHeader: string }>;
+      sampleRowCount: number;
+      suggestedColumnMappings: Record<string, { colIndex: number; colLetter: string; headerText: string }>;
+    };
+    assert.equal(reInspectJson.headerRow, 5);
+    assert.equal(reInspectJson.sampleRowCount, 1);
+    const invValCol = reInspectJson.columns.find((c) => c.rawHeader === 'Total Inv Amt');
+    assert.ok(invValCol, 'Re-inspection of Row 5 must expose renamed column "Total Inv Amt"');
+    assert.equal(
+      reInspectJson.suggestedColumnMappings.invoiceValue,
+      undefined,
+      'Must never silently guess unrecognized column "Total Inv Amt"'
+    );
+
+    // Master Admin explicitly maps b2b_outward_v23 -> b2b_sez_de on Row 5 and binds "Total Inv Amt" -> invoiceValue
+    const v23MappedConfig = JSON.parse(JSON.stringify(tplV23.mappingConfig));
+    const v23B2bEntry = v23MappedConfig.sheets.find(
+      (s: { sheetName: string }) => s.sheetName === 'b2b_outward_v23'
+    );
+    v23B2bEntry.classification = 'required';
+    v23B2bEntry.sampleRowPolicy = 'clear_and_populate';
+    v23B2bEntry.datasetKey = 'b2b_sez_de';
+    v23B2bEntry.headerRow = 5;
+    v23B2bEntry.columnMappings = {
+      ...reInspectJson.suggestedColumnMappings,
+      invoiceValue: {
+        colIndex: invValCol!.colIndex,
+        colLetter: invValCol!.colLetter,
+        headerText: invValCol!.rawHeader,
+      },
+    };
+
+    const saveV23Res = await fetch(
+      `${baseUrl}/api/admin/gstr1/templates/${tplV23.id}/mapping`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+        body: JSON.stringify({ mappingConfig: v23MappedConfig }),
+      }
+    );
+    assert.equal(saveV23Res.status, 200);
+    const saveV23Json = (await saveV23Res.json()) as { validation: { valid: boolean } };
+    assert.equal(saveV23Json.validation.valid, true, 'Explicit Admin remapping must clear all blockers');
+
+    // Activate V2.2, then Rollback to V2.0 and confirm V2.0 export still works identically
+    const actV22Res = await fetch(
+      `${baseUrl}/api/admin/gstr1/templates/${tplV22.id}/activate`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${admin.token}` },
+      }
+    );
+    assert.equal(actV22Res.status, 200);
+
+    // Rollback to V2.0
+    const rollbackV20Res = await fetch(
+      `${baseUrl}/api/admin/gstr1/templates/${tplV20.id}/activate`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${admin.token}` },
+      }
+    );
+    assert.equal(rollbackV20Res.status, 200);
+    const rollbackCheck = await (
+      await fetch(`${baseUrl}/api/gstr1/active-template`, {
+        headers: { Authorization: `Bearer ${admin.token}` },
+      })
+    ).json();
+    assert.equal(rollbackCheck.activeTemplate.id, tplV20.id);
+
+    // Verify existing V2.0 export behavior remains completely unchanged after rollback
+    const postRollbackExport = await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({ financialYear: '2026-27', returnPeriod: '10/2026' }),
+    });
+    assert.equal(postRollbackExport.status, 201);
+
+    // =========================================================================
+    // PART F: Phase 3 — Dynamic Mapping-Driven Converter & Split-HSN Acceptance
+    // =========================================================================
+
+    // Record SHA-256 hashes of original template binaries on disk before Phase 3 exports
+    const readTemplateDiskHash = async (storedFilePath: string): Promise<string> => {
+      const full = path.join(tmpStorageDir, 'templates', storedFilePath);
+      const buf = await fs.readFile(full);
+      return crypto.createHash('sha256').update(buf).digest('hex');
+    };
+    const v20HashBefore = await readTemplateDiskHash(tplV20.storedFilePath);
+    const v22HashBefore = await readTemplateDiskHash(tplV22.storedFilePath);
+    const v23HashBefore = await readTemplateDiskHash(tplV23.storedFilePath);
+
+    // F1. V2.2 Split-HSN (hsn(b2b) + hsn(b2c)) Conversion, Reconciliation & Untouched Sheet Preservation
+    const actV22Phase3Res = await fetch(
+      `${baseUrl}/api/admin/gstr1/templates/${tplV22.id}/activate`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${admin.token}` },
+      }
+    );
+    assert.equal(actV22Phase3Res.status, 200);
+
+    const previewV22Res = await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({ financialYear: '2026-27', returnPeriod: '10/2026' }),
+    });
+    assert.equal(previewV22Res.status, 200);
+    const previewV22Json = (await previewV22Res.json()) as {
+      activeTemplate: Gstr1TemplateRecord;
+      summary: Gstr1ExportRecord['summary'];
+    };
+    assert.equal(previewV22Json.summary.canExport, true);
+    assert.equal(previewV22Json.summary.templateVersion, 'V2.2');
+    assert.equal(previewV22Json.summary.hsnMode, 'split');
+    assert.ok(Array.isArray(previewV22Json.summary.mappedSheetRowCounts));
+    const v22MappedNames = previewV22Json.summary.mappedSheetRowCounts!.map((m) => m.sheetName);
+    assert.ok(v22MappedNames.includes('hsn(b2b)'), 'V2.2 preview must report hsn(b2b) separately');
+    assert.ok(v22MappedNames.includes('hsn(b2c)'), 'V2.2 preview must report hsn(b2c) separately');
+    assert.ok(!v22MappedNames.includes('hsn'), 'V2.2 preview must not report combined hsn');
+    assert.ok((previewV22Json.summary.preservedSheetCount ?? 0) >= 10);
+
+    const exportV22Res = await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({ financialYear: '2026-27', returnPeriod: '10/2026' }),
+    });
+    assert.equal(exportV22Res.status, 201);
+    const { exportRecord: exportV22 } = (await exportV22Res.json()) as {
+      exportRecord: Gstr1ExportRecord;
+    };
+    assert.equal(exportV22.templateId, tplV22.id);
+    assert.equal(exportV22.templateVersion, 'V2.2');
+    assert.ok(exportV22.mappingSnapshot, 'Export record must persist frozen mappingSnapshot');
+    assert.equal(exportV22.mappingSnapshot!.hsnMode, 'split');
+    assert.ok(
+      exportV22.mappingSnapshot!.sheets.some(
+        (s) => s.sheetName === 'hsn(b2b)' && s.datasetKey === 'hsn_b2b'
+      )
+    );
+    assert.ok(
+      exportV22.mappingSnapshot!.sheets.some(
+        (s) => s.sheetName === 'hsn(b2c)' && s.datasetKey === 'hsn_b2c'
+      )
+    );
+
+    const dlV22Res = await fetch(
+      `${baseUrl}/api/clients/${client1.id}/gstr1/exports/${exportV22.id}/download`,
+      { headers: { Authorization: `Bearer ${staff.token}` } }
+    );
+    assert.equal(dlV22Res.status, 200);
+    const exportV22Buf = Buffer.from(await dlV22Res.arrayBuffer());
+
+    // Reopen V2.2 workbook with ExcelJS and verify split HSN rows & reconciliation
+    const wbOutV22 = new ExcelJS.Workbook();
+    await wbOutV22.xlsx.load(exportV22Buf as unknown as ArrayBuffer);
+
+    const readHsnRowsFromWs = (ws: ExcelJS.Worksheet, startRow = 5) => {
+      const out: Array<{
+        hsn: string;
+        desc: string;
+        uqc: string;
+        qty: number;
+        totalValue: number;
+        rate: number;
+        taxable: number;
+      }> = [];
+      for (let r = startRow; r <= ws.rowCount; r++) {
+        const code = ws.getRow(r).getCell(1).value;
+        if (!code) continue;
+        out.push({
+          hsn: String(code),
+          desc: String(ws.getRow(r).getCell(2).value || ''),
+          uqc: String(ws.getRow(r).getCell(3).value || ''),
+          qty: Number(ws.getRow(r).getCell(4).value || 0),
+          totalValue: Number(ws.getRow(r).getCell(5).value || 0),
+          rate: Number(ws.getRow(r).getCell(6).value || 0),
+          taxable: Number(ws.getRow(r).getCell(7).value || 0),
+        });
+      }
+      return out;
+    };
+
+    const wsHsnB2b = wbOutV22.getWorksheet('hsn(b2b)')!;
+    const wsHsnB2c = wbOutV22.getWorksheet('hsn(b2c)')!;
+    assert.ok(wsHsnB2b && wsHsnB2c, 'Both split HSN worksheets must exist in V2.2 export');
+
+    const b2bHsnRows = readHsnRowsFromWs(wsHsnB2b, 5);
+    const b2cHsnRows = readHsnRowsFromWs(wsHsnB2c, 5);
+
+    // B2B HSN must contain SAC 996712 Agency Charges netted with CDNR Credit Note (2500 - 1000 = 1500)
+    const b2bAgency = b2bHsnRows.find(
+      (r) => r.hsn === '996712' && r.desc.toLowerCase() === 'agency charges'
+    );
+    assert.ok(b2bAgency, 'SAC 996712 Agency Charges must appear in hsn(b2b)');
+    assert.equal(b2bAgency.uqc, 'NA');
+    assert.equal(b2bAgency.taxable, 1500, 'CDNR Credit Note must subtract strictly from hsn(b2b)');
+    assert.ok(
+      !b2bHsnRows.some((r) => r.hsn === '848180' || r.hsn === '401693'),
+      'Unregistered B2CL/B2CS/CDNUR HSN items must NOT leak into hsn(b2b)'
+    );
+
+    // B2C HSN must contain B2CL + CDNUR Debit Note (848180: 120k + 20k = 140k) and B2CS (401693: 8k)
+    const b2cValve = b2cHsnRows.find((r) => r.hsn === '848180');
+    assert.ok(b2cValve, 'B2CL/CDNUR HSN 848180 must appear in hsn(b2c)');
+    assert.equal(b2cValve.qty, 14);
+    assert.equal(b2cValve.taxable, 140000, 'CDNUR Debit Note must add strictly to hsn(b2c)');
+    const b2cGasket = b2cHsnRows.find((r) => r.hsn === '401693');
+    assert.ok(b2cGasket, 'B2CS HSN 401693 must appear in hsn(b2c)');
+    assert.equal(b2cGasket.qty, 8);
+    assert.equal(b2cGasket.taxable, 8000);
+    assert.ok(
+      !b2cHsnRows.some((r) => r.hsn === '996712'),
+      'Registered B2B/CDNR SAC 996712 must NOT leak into hsn(b2c)'
+    );
+
+    // Exact split-HSN taxable reconciliation: sum(hsn(b2b)) + sum(hsn(b2c)) === net totalTaxableValue
+    const sumB2bTaxable = b2bHsnRows.reduce((s, r) => s + r.taxable, 0);
+    const sumB2cTaxable = b2cHsnRows.reduce((s, r) => s + r.taxable, 0);
+    assert.equal(sumB2bTaxable, 35984);
+    assert.equal(sumB2cTaxable, 148000);
+    assert.equal(
+      Number((sumB2bTaxable + sumB2cTaxable).toFixed(2)),
+      Number(exportV22.summary.totalTaxableValue),
+      'Split HSN(B2B) + HSN(B2C) taxable totals must exactly equal net outward taxable value'
+    );
+
+    // Raw OOXML ZIP byte-for-byte preservation for untouched unsupported & unknown worksheets
+    const origV22Zip = await JSZip.loadAsync(v22Phase2Buf);
+    const outV22Zip = await JSZip.loadAsync(exportV22Buf);
+    assert.equal(outV22Zip.file('xl/calcChain.xml'), null, 'calcChain.xml must be dropped on export');
+    const outV22WorkbookXml = await outV22Zip.file('xl/workbook.xml')!.async('string');
+    assert.ok(
+      outV22WorkbookXml.includes('fullCalcOnLoad="1"'),
+      'Exported V2.2 workbook must force Excel recalculation on open'
+    );
+    const origDiscV22 = tplV22.discoveredSchema!;
+    for (const preservedName of ['eco', 'b2ba', 'table16_future', 'Master', 'Help Instructions']) {
+      const sheetMeta = origDiscV22.sheets.find((s) => s.sheetName === preservedName)!;
+      assert.ok(sheetMeta, `Expected discovered sheet ${preservedName}`);
+      const origXml = await origV22Zip.file(sheetMeta.zipPath)!.async('string');
+      const outXml = await outV22Zip.file(sheetMeta.zipPath)!.async('string');
+      assert.equal(
+        outXml,
+        origXml,
+        `Preserved worksheet "${preservedName}" XML must remain 100% byte-for-byte identical`
+      );
+    }
+    assert.equal(wbOutV22.getWorksheet('table16_future')!.getRow(5).getCell(1).value, 'SAMPLE-1');
+    assert.equal(wbOutV22.getWorksheet('eco')!.getRow(5).getCell(1).value, '09SAMPLE0000A1Z5');
+    assert.equal(wbOutV22.getWorksheet('Master')!.state, 'veryHidden');
+
+    // F2. Renamed Sheet + Shifted Row 5 Header + Renamed Column ("Total Inv Amt") — Zero Code Changes!
+    const actV23Res = await fetch(
+      `${baseUrl}/api/admin/gstr1/templates/${tplV23.id}/activate`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${admin.token}` },
+      }
+    );
+    assert.equal(actV23Res.status, 200);
+
+    const previewV23Res = await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({ financialYear: '2026-27', returnPeriod: '10/2026' }),
+    });
+    assert.equal(previewV23Res.status, 200);
+    const previewV23Json = (await previewV23Res.json()) as {
+      summary: Gstr1ExportRecord['summary'];
+    };
+    assert.equal(previewV23Json.summary.canExport, true);
+    const renamedSummaryItem = previewV23Json.summary.mappedSheetRowCounts?.find(
+      (m) => m.sheetName === 'b2b_outward_v23'
+    );
+    assert.ok(renamedSummaryItem, 'Preview must show renamed target worksheet b2b_outward_v23');
+    assert.equal(renamedSummaryItem.headerRow, 5);
+    assert.equal(renamedSummaryItem.rowCount, 3);
+
+    const exportV23Res = await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({ financialYear: '2026-27', returnPeriod: '10/2026' }),
+    });
+    assert.equal(exportV23Res.status, 201);
+    const { exportRecord: exportV23 } = (await exportV23Res.json()) as {
+      exportRecord: Gstr1ExportRecord;
+    };
+    assert.equal(exportV23.templateId, tplV23.id);
+    assert.equal(exportV23.mappingSnapshot?.hsnMode, 'single');
+
+    const dlV23Res = await fetch(
+      `${baseUrl}/api/clients/${client1.id}/gstr1/exports/${exportV23.id}/download`,
+      { headers: { Authorization: `Bearer ${staff.token}` } }
+    );
+    assert.equal(dlV23Res.status, 200);
+    const exportV23Buf = Buffer.from(await dlV23Res.arrayBuffer());
+    const wbOutV23 = new ExcelJS.Workbook();
+    await wbOutV23.xlsx.load(exportV23Buf as unknown as ArrayBuffer);
+    const wsRenamedB2b = wbOutV23.getWorksheet('b2b_outward_v23')!;
+    assert.equal(wsRenamedB2b.getCell('A1').value, 'Future GSTN V2.3 Shifted Table');
+    assert.equal(
+      wsRenamedB2b.getRow(5).getCell(5).value,
+      'Total Inv Amt',
+      'Row 5 renamed header must remain intact'
+    );
+    // Data starts on Row 6 (shifted header Row 5), replacing sample V23-001!
+    assert.equal(wsRenamedB2b.getRow(6).getCell(3).value, 'ASR-101');
+    assert.equal(
+      wsRenamedB2b.getRow(6).getCell(5).value,
+      8241,
+      'Invoice Value must populate dynamically into renamed column "Total Inv Amt" on Row 6'
+    );
+    assert.equal(wsRenamedB2b.getRow(7).getCell(3).value, 'ASR-102');
+    assert.equal(wsRenamedB2b.getRow(8).getCell(3).value, 'ASR-102');
+    assert.equal(wsRenamedB2b.getRow(9).getCell(3).value, null, 'No leftover sample rows after Row 8');
+
+    // F3. Zero-Row Clearing, clear_sample_only Policy, & preserve_untouched Policy Verification
+    const wbPolicyTest = new ExcelJS.Workbook();
+    const pB2b = wbPolicyTest.addWorksheet('b2b,sez,de');
+    pB2b.getRow(4).values = [
+      'GSTIN/UIN of Recipient', 'Receiver Name', 'Invoice Number', 'Invoice date',
+      'Invoice Value', 'Place Of Supply', 'Reverse Charge', 'Invoice Type',
+      'Rate', 'Taxable Value', 'Cess Amount',
+    ];
+    pB2b.getRow(5).values = ['09OLD0000000001', 'OLD', 'OLD-1', '01-Jan-2026', 118, '09-Uttar Pradesh', 'N', 'Regular B2B', 18, 100, 0];
+    const pB2cl = wbPolicyTest.addWorksheet('b2cl');
+    pB2cl.getRow(4).values = [
+      'Invoice Number', 'Invoice date', 'Invoice Value', 'Place Of Supply', 'Rate', 'Taxable Value', 'Cess Amount',
+    ];
+    pB2cl.getRow(5).values = ['B2CL-SAMPLE', '01-Jan-2026', 300000, '27-Maharashtra', 18, 254237, 0];
+    const pHsn = wbPolicyTest.addWorksheet('hsn');
+    pHsn.getRow(4).values = hsnCols;
+    pHsn.getRow(5).values = ['9999', 'SAMPLE HSN', 'NOS-NUMBERS', 1, 118, 18, 100, 18, 0, 0, 0];
+    const pDocs = wbPolicyTest.addWorksheet('docs');
+    pDocs.getRow(4).values = ['Nature of Document', 'Sr. No. From', 'Sr. No. To', 'Total Number', 'Cancelled'];
+    pDocs.getRow(5).values = ['Invoices for outward supply', 'SAMPLE-1', 'SAMPLE-9', 9, 0];
+    const pClearOnly = wbPolicyTest.addWorksheet('optional_scratch');
+    pClearOnly.getRow(4).values = ['Scratch Col A', 'Scratch Col B'];
+    pClearOnly.getRow(5).values = ['MUST-BE-CLEARED', 999];
+    const pUnknownKeep = wbPolicyTest.addWorksheet('table99_unknown');
+    pUnknownKeep.getRow(4).values = ['Future Col'];
+    pUnknownKeep.getRow(5).values = ['MUST-STAY-UNTOUCHED'];
+    const policyTplBuf = Buffer.from(await wbPolicyTest.xlsx.writeBuffer());
+
+    const { inspectAndBuildDraftGstr1Template } = await import('../src/server/gstr1Template.ts');
+    const policyDraft = await inspectAndBuildDraftGstr1Template(policyTplBuf, 'PolicyTest_V2.4.xlsx');
+    const policyMapping = JSON.parse(JSON.stringify(policyDraft.mappingConfig));
+    const scratchEntry = policyMapping.sheets.find(
+      (s: { sheetName: string }) => s.sheetName === 'optional_scratch'
+    );
+    scratchEntry.classification = 'optional';
+    scratchEntry.sampleRowPolicy = 'clear_sample_only';
+    const unkKeepEntry = policyMapping.sheets.find(
+      (s: { sheetName: string }) => s.sheetName === 'table99_unknown'
+    );
+    unkKeepEntry.acknowledgedByAdmin = true;
+    unkKeepEntry.sampleRowPolicy = 'preserve_untouched';
+    policyMapping.acknowledgedUnmappedSheets = ['table99_unknown'];
+
+    const policyTemplateRecord: Gstr1TemplateRecord = {
+      id: 'tpl-policy-test',
+      filename: 'PolicyTest_V2.4.xlsx',
+      version: 'V2.4',
+      storedFilePath: 'dummy.xlsx',
+      fileSizeBytes: policyTplBuf.length,
+      status: 'active',
+      validatedSheets: [],
+      validationSummary: { allSheetNames: policyDraft.allSheetNames },
+      schemaVersion: 2,
+      discoveredSchema: policyDraft.discoveredSchema,
+      mappingConfig: policyMapping,
+      uploadedBy: admin.user.id,
+      uploadedAt: new Date().toISOString(),
+    };
+
+    const policyClient: ClientRecord = {
+      id: 'p3-client',
+      name: 'Phase3 Test Co',
+      gstin: '07AABCU9603R1ZM',
+      stateCode: '07',
+      defaultFinancialYear: '2026-27',
+      defaultReturnPeriod: '10/2026',
+      createdBy: admin.user.id,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const mkLine = (
+      description: string,
+      hsnCode: string,
+      quantity: number,
+      units: string,
+      rate: number,
+      gstRate: number
+    ) => ({
+      id: crypto.randomUUID(),
+      slNo: 1,
+      description,
+      hsnCode,
+      quantity: String(quantity),
+      units,
+      rate: rate.toFixed(2),
+      discount: '0.00',
+      taxableValue: (quantity * rate).toFixed(2),
+      gstRate: String(gstRate),
+      cgstRate: '0',
+      cgstAmount: '0.00',
+      sgstRate: '0',
+      sgstAmount: '0.00',
+      igstRate: '0',
+      igstAmount: '0.00',
+      cessAmount: '0.00',
+      lineTotal: '0.00',
+    });
+
+    const singleB2bInvOnly = makeSalesInvoice(policyClient, {
+      id: 'p3-single-b2b',
+      invoiceNumber: 'P3-001',
+      invoiceDate: '2026-10-12',
+      receiverName: 'ALPHA CORP',
+      receiverGstin: '09AAQFK8058G1ZQ',
+      placeOfSupply: '09-Uttar Pradesh',
+      taxTreatment: 'inter',
+      items: [mkLine('Steel Rod', '7214', 10, 'KGS', 1000, 18)],
+    });
+
+    const policyPrepared = previewAndValidateGstr1({
+      client: policyClient,
+      salesInvoices: [singleB2bInvOnly],
+      creditDebitNotes: [],
+      activeTemplate: policyTemplateRecord,
+    });
+    assert.equal(policyPrepared.summary.canExport, true);
+    assert.deepEqual(policyPrepared.summary.clearedOnlySheetNames, ['optional_scratch']);
+
+    const policyOutBuf = await populateGstr1TemplateWorkbook({
+      templateBuffer: policyTplBuf,
+      template: policyTemplateRecord,
+      prepared: policyPrepared,
+    });
+    const wbPolicyOut = new ExcelJS.Workbook();
+    await wbPolicyOut.xlsx.load(policyOutBuf as unknown as ArrayBuffer);
+    assert.equal(wbPolicyOut.getWorksheet('b2b,sez,de')!.getRow(5).getCell(3).value, 'P3-001');
+    assert.equal(
+      wbPolicyOut.getWorksheet('b2cl')!.getRow(5).getCell(1).value,
+      null,
+      'Zero-row clear_and_populate worksheet (b2cl) must clear sample rows'
+    );
+    assert.equal(
+      wbPolicyOut.getWorksheet('optional_scratch')!.getRow(5).getCell(1).value,
+      null,
+      'clear_sample_only worksheet must clear sample rows without populating'
+    );
+    assert.equal(
+      wbPolicyOut.getWorksheet('optional_scratch')!.getRow(4).getCell(1).value,
+      'Scratch Col A',
+      'clear_sample_only worksheet must preserve header row'
+    );
+    assert.equal(
+      wbPolicyOut.getWorksheet('table99_unknown')!.getRow(5).getCell(1).value,
+      'MUST-STAY-UNTOUCHED',
+      'preserve_untouched unknown worksheet must remain intact'
+    );
+
+    // F4. Blocking Export on Unmapped Required Dataset, Incomplete Split HSN, & Unmapped Compliance Field
+    // Case A: Unmapped required dataset (client has B2CS invoice, template omits b2cs)
+    const b2csInv = makeSalesInvoice(policyClient, {
+      id: 'p3-b2cs-1',
+      invoiceNumber: 'P3-B2CS-1',
+      invoiceDate: '2026-10-12',
+      receiverName: 'Walk-in Customer',
+      receiverGstin: '',
+      placeOfSupply: '07-Delhi',
+      taxTreatment: 'intra',
+      items: [mkLine('Gasket', '401693', 2, 'PCS', 500, 18)],
+    });
+    const unmappedDatasetPreview = previewAndValidateGstr1({
+      client: policyClient,
+      salesInvoices: [singleB2bInvOnly, b2csInv],
+      creditDebitNotes: [],
+      activeTemplate: policyTemplateRecord, // does NOT map b2cs!
+    });
+    assert.equal(unmappedDatasetPreview.summary.canExport, false);
+    assert.ok(
+      unmappedDatasetPreview.summary.blockingErrors.some(
+        (e) => e.code === 'UNMAPPED_REQUIRED_DATASET' && e.documentNumber === 'b2cs'
+      ),
+      'Must block export with UNMAPPED_REQUIRED_DATASET when client has B2CS data but active template lacks b2cs mapping'
+    );
+    await assert.rejects(
+      populateGstr1TemplateWorkbook({
+        templateBuffer: policyTplBuf,
+        template: policyTemplateRecord,
+        prepared: unmappedDatasetPreview,
+      }),
+      /silent data loss|no worksheet mapped/i,
+      'Direct populateGstr1TemplateWorkbook call must also refuse to silently drop unmapped dataset'
+    );
+
+    // Case B: Incomplete split HSN (hsn_b2b mapped, hsn_b2c missing)
+    const incompleteSplitTpl: Gstr1TemplateRecord = JSON.parse(JSON.stringify(tplV22));
+    const hsnB2cEntryDrop = incompleteSplitTpl.mappingConfig!.sheets.find(
+      (s) => s.sheetName === 'hsn(b2c)'
+    )!;
+    hsnB2cEntryDrop.classification = 'unsupported_preserve';
+    hsnB2cEntryDrop.sampleRowPolicy = 'preserve_untouched';
+    delete hsnB2cEntryDrop.datasetKey;
+    const incompleteSplitPreview = previewAndValidateGstr1({
+      client: policyClient,
+      salesInvoices: [singleB2bInvOnly, b2csInv],
+      creditDebitNotes: [],
+      activeTemplate: incompleteSplitTpl,
+    });
+    assert.equal(incompleteSplitPreview.summary.canExport, false);
+    assert.ok(
+      incompleteSplitPreview.summary.blockingErrors.some((e) => e.code === 'UNMAPPED_HSN_DATASET'),
+      'Incomplete split HSN mapping must block export with UNMAPPED_HSN_DATASET'
+    );
+
+    // Case C: Unmapped compliance-critical optional column (E-Commerce GSTIN present on invoice, absent in template mapping)
+    const ecomInv = makeSalesInvoice(policyClient, {
+      id: 'p3-ecom-1',
+      invoiceNumber: 'P3-ECO-1',
+      invoiceDate: '2026-10-12',
+      receiverName: 'ALPHA CORP',
+      receiverGstin: '09AAQFK8058G1ZQ',
+      placeOfSupply: '09-Uttar Pradesh',
+      taxTreatment: 'inter',
+      ecommerceGstin: '29AABCT1332L000',
+      items: [mkLine('Steel Rod', '7214', 10, 'KGS', 1000, 18)],
+    });
+    const ecomBlockedPreview = previewAndValidateGstr1({
+      client: policyClient,
+      salesInvoices: [ecomInv],
+      creditDebitNotes: [],
+      activeTemplate: policyTemplateRecord, // policyTemplateRecord's b2b,sez,de has no E-Commerce GSTIN column
+    });
+    assert.equal(ecomBlockedPreview.summary.canExport, false);
+    assert.ok(
+      ecomBlockedPreview.summary.blockingErrors.some((e) => e.code === 'UNMAPPED_COMPLIANCE_FIELD'),
+      'Must block export when client has E-Commerce GSTIN data that active template cannot map'
+    );
+
+    // Case D: Missing mandatory HSN on invoice line item blocks export
+    const noHsnInv = makeSalesInvoice(policyClient, {
+      id: 'p3-nohsn-1',
+      invoiceNumber: 'P3-NOHSN',
+      invoiceDate: '2026-10-12',
+      receiverName: 'ALPHA CORP',
+      receiverGstin: '09AAQFK8058G1ZQ',
+      placeOfSupply: '09-Uttar Pradesh',
+      taxTreatment: 'inter',
+      items: [mkLine('Mystery Item', '', 1, 'NOS', 1000, 18)],
+    });
+    const noHsnPreview = previewAndValidateGstr1({
+      client: policyClient,
+      salesInvoices: [noHsnInv],
+      creditDebitNotes: [],
+      activeTemplate: policyTemplateRecord,
+    });
+    assert.equal(noHsnPreview.summary.canExport, false);
+    assert.ok(noHsnPreview.summary.blockingErrors.some((e) => e.code === 'MISSING_HSN'));
+
+    // F5. Rollback (V2.3 -> V2.0), Historical Export Immutability & Original Template Binary Immutability
+    const rollbackFinalRes = await fetch(
+      `${baseUrl}/api/admin/gstr1/templates/${tplV20.id}/activate`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${admin.token}` },
+      }
+    );
+    assert.equal(rollbackFinalRes.status, 200);
+
+    // Historical V2.2 & V2.3 exports remain downloadable & unchanged after rolling back to V2.0!
+    const histDlV22 = await fetch(
+      `${baseUrl}/api/clients/${client1.id}/gstr1/exports/${exportV22.id}/download`,
+      { headers: { Authorization: `Bearer ${staff.token}` } }
+    );
+    assert.equal(histDlV22.status, 200);
+    const histV22Buf = Buffer.from(await histDlV22.arrayBuffer());
+    assert.equal(
+      crypto.createHash('sha256').update(histV22Buf).digest('hex'),
+      crypto.createHash('sha256').update(exportV22Buf).digest('hex'),
+      'Historical V2.2 export file must remain byte-for-byte immutable after rollback to V2.0'
+    );
+
+    const histDlV23 = await fetch(
+      `${baseUrl}/api/clients/${client1.id}/gstr1/exports/${exportV23.id}/download`,
+      { headers: { Authorization: `Bearer ${staff.token}` } }
+    );
+    assert.equal(histDlV23.status, 200);
+    const histV23Buf = Buffer.from(await histDlV23.arrayBuffer());
+    assert.equal(
+      crypto.createHash('sha256').update(histV23Buf).digest('hex'),
+      crypto.createHash('sha256').update(exportV23Buf).digest('hex'),
+      'Historical V2.3 export file must remain byte-for-byte immutable after rollback to V2.0'
+    );
+
+    // Export history retains distinct templateVersion & frozen mappingSnapshot for every export
+    const historyListJson = (await (
+      await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/exports`, {
+        headers: { Authorization: `Bearer ${staff.token}` },
+      })
+    ).json()) as { exports: Gstr1ExportRecord[] };
+    const histRecV22 = historyListJson.exports.find((e) => e.id === exportV22.id);
+    const histRecV23 = historyListJson.exports.find((e) => e.id === exportV23.id);
+    assert.equal(histRecV22?.templateVersion, 'V2.2');
+    assert.equal(histRecV22?.mappingSnapshot?.hsnMode, 'split');
+    assert.equal(histRecV23?.templateVersion, tplV23.version);
+    assert.ok(
+      histRecV23?.mappingSnapshot?.sheets.some(
+        (s) => s.sheetName === 'b2b_outward_v23' && s.headerRow === 5
+      )
+    );
+
+    // Fresh export after rollback produces V2.0 single-HSN workbook
+    const freshV20Res = await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({ financialYear: '2026-27', returnPeriod: '10/2026' }),
+    });
+    assert.equal(freshV20Res.status, 201);
+    const { exportRecord: freshV20 } = (await freshV20Res.json()) as {
+      exportRecord: Gstr1ExportRecord;
+    };
+    assert.equal(freshV20.templateVersion, 'V2.0');
+    assert.equal(freshV20.mappingSnapshot?.hsnMode, 'single');
+
+    // Original template binaries on disk MUST remain 100% untouched (identical SHA-256)
+    assert.equal(await readTemplateDiskHash(tplV20.storedFilePath), v20HashBefore);
+    assert.equal(await readTemplateDiskHash(tplV22.storedFilePath), v22HashBefore);
+    assert.equal(await readTemplateDiskHash(tplV23.storedFilePath), v23HashBefore);
+
     console.log(
-      '11. GSTR-1 Preparation module tests (classification, rate/HSN aggregation, Credit/Debit Notes, surgical OOXML 21-sheet preservation, sample clearing, x14:dataValidations, isolation & live progress) PASSED!'
+      '11. GSTR-1 Preparation module tests (classification, rate/HSN aggregation, Credit/Debit Notes, surgical OOXML 21-sheet preservation, Phase 1 dynamic discovery, Phase 2 compatibility/mapping/draft-lifecycle, Phase 3 dynamic converter/split-HSN/renamed-sheets/policy-guards/rollback/immutability, x14:dataValidations, isolation & live progress) PASSED!'
     );
   } finally {
     if (httpServer) {

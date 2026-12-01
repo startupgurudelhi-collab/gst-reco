@@ -1,16 +1,36 @@
+import crypto from 'crypto';
 import JSZip from 'jszip';
+import {
+  normalizeGstr1Header,
+  scoreGstr1HeaderRowTokens,
+} from '../shared/gstr1DatasetRegistry.ts';
+import type {
+  Gstr1DiscoveredColumn,
+  Gstr1DiscoveredSheet,
+  Gstr1DiscoveredWorkbookSchema,
+  Gstr1SheetVisibility,
+} from '../shared/types.ts';
 
 export interface OoxmlSheetPatch {
-  /** Exact worksheet tab name inside xl/workbook.xml (e.g., "b2b,sez,de", "hsn"). */
+  /** Exact worksheet tab name inside xl/workbook.xml (e.g., "b2b,sez,de", "hsn", "hsn(b2b)"). */
   sheetName: string;
-  /** 1-based header row index (4 in the official GSTN GSTR-1 template). Rows 1..headerRow stay intact. */
+  /** 1-based header row index (e.g. 4 in standard GSTN templates). Rows 1..headerRow stay intact. */
   headerRow: number;
   /**
-   * Data rows to write starting at headerRow + 1 (Row 5).
+   * Data rows to write starting at headerRow + 1.
    * Each row is an array of [1-based column index, value].
    * Empty array clears all sample rows from headerRow + 1 onwards while preserving rows 1..headerRow.
    */
   rows: Array<Array<[number, string | number]>>;
+}
+
+export interface OoxmlSheetManifestEntry {
+  sheetName: string;
+  sheetId: string;
+  rId: string;
+  zipPath: string;
+  orderIndex: number;
+  visibility: Gstr1SheetVisibility;
 }
 
 export interface OoxmlWorkbookInspection {
@@ -18,6 +38,10 @@ export interface OoxmlWorkbookInspection {
   hasWorkbookRels: boolean;
   sheetPathsByName: Map<string, string>;
   sheetNames: string[];
+  sheetsMeta: OoxmlSheetManifestEntry[];
+  hasCalcChain: boolean;
+  hasStylesXml: boolean;
+  hasSharedStringsXml: boolean;
 }
 
 /**
@@ -116,6 +140,9 @@ export async function inspectXlsxOoxmlStructure(
   const zip = await JSZip.loadAsync(buffer);
   const workbookEntry = zip.file('xl/workbook.xml');
   const relsEntry = zip.file('xl/_rels/workbook.xml.rels');
+  const hasCalcChain = Boolean(zip.file('xl/calcChain.xml'));
+  const hasStylesXml = Boolean(zip.file('xl/styles.xml'));
+  const hasSharedStringsXml = Boolean(zip.file('xl/sharedStrings.xml'));
 
   if (!workbookEntry || !relsEntry) {
     return {
@@ -123,6 +150,10 @@ export async function inspectXlsxOoxmlStructure(
       hasWorkbookRels: Boolean(relsEntry),
       sheetPathsByName: new Map(),
       sheetNames: [],
+      sheetsMeta: [],
+      hasCalcChain,
+      hasStylesXml,
+      hasSharedStringsXml,
     };
   }
 
@@ -143,18 +174,39 @@ export async function inspectXlsxOoxmlStructure(
 
   const sheetPathsByName = new Map<string, string>();
   const sheetNames: string[] = [];
+  const sheetsMeta: OoxmlSheetManifestEntry[] = [];
   const sheetRx = /<(?:[a-zA-Z0-9_]+:)?sheet\b([^>]*)\/?\s*>/g;
   let sheetMatch: RegExpExecArray | null;
+  let orderIndex = 0;
   while ((sheetMatch = sheetRx.exec(workbookXml)) !== null) {
     const attrs = parseXmlAttributes(sheetMatch[1]);
     const name = attrs.name;
-    const rId = attrs['r:id'] || attrs.id;
+    const rId = attrs['r:id'] || attrs.id || '';
+    const sheetId = attrs.sheetId || String(orderIndex + 1);
+    const rawState = (attrs.state || '').toLowerCase();
+    const visibility: Gstr1SheetVisibility =
+      rawState === 'veryhidden'
+        ? 'veryHidden'
+        : rawState === 'hidden'
+          ? 'hidden'
+          : 'visible';
+
     if (name) {
       sheetNames.push(name);
       const targetPath = rId ? relTargetById.get(rId) : undefined;
-      if (targetPath && zip.file(targetPath)) {
-        sheetPathsByName.set(name, targetPath);
+      const validZipPath = targetPath && zip.file(targetPath) ? targetPath : '';
+      if (validZipPath) {
+        sheetPathsByName.set(name, validZipPath);
       }
+      sheetsMeta.push({
+        sheetName: name,
+        sheetId,
+        rId,
+        zipPath: validZipPath,
+        orderIndex,
+        visibility,
+      });
+      orderIndex++;
     }
   }
 
@@ -163,6 +215,10 @@ export async function inspectXlsxOoxmlStructure(
     hasWorkbookRels: true,
     sheetPathsByName,
     sheetNames,
+    sheetsMeta,
+    hasCalcChain,
+    hasStylesXml,
+    hasSharedStringsXml,
   };
 }
 
@@ -525,3 +581,544 @@ export async function patchGstr1TemplateWorkbookOoxml(params: {
     compressionOptions: { level: 6 },
   });
 }
+
+// ---------------------------------------------------------------------------
+// Phase 1: Read-Only Dynamic OOXML Workbook & Worksheet Discovery
+// ---------------------------------------------------------------------------
+
+/**
+ * Decodes xl/sharedStrings.xml into an indexed array of plain strings (supporting <t> and rich-text <r><t>).
+ */
+export function parseSharedStringsXml(sharedStringsXml: string): string[] {
+  const strings: string[] = [];
+  const siRx = /<si\b[^>]*>([\s\S]*?)<\/si>/g;
+  let siMatch: RegExpExecArray | null;
+  while ((siMatch = siRx.exec(sharedStringsXml)) !== null) {
+    const inner = siMatch[1] || '';
+    const tRx = /<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g;
+    let text = '';
+    let tMatch: RegExpExecArray | null;
+    while ((tMatch = tRx.exec(inner)) !== null) {
+      text += decodeXmlEntities(tMatch[1] || '');
+    }
+    strings.push(text);
+  }
+  return strings;
+}
+
+interface DecodedCellValue {
+  colIdx: number;
+  ref: string;
+  styleId?: string;
+  hasFormula: boolean;
+  valueType: 'text' | 'number' | 'date' | 'formula' | 'empty';
+  text: string;
+}
+
+function decodeCellXmlValue(cell: ParsedCellBlock, sharedStrings: string[]): DecodedCellValue {
+  const full = cell.fullXml;
+  const openTagEnd = full.indexOf('>');
+  const openTag = openTagEnd >= 0 ? full.slice(0, openTagEnd) : full;
+  const typeMatch = openTag.match(/\bt="([^"]+)"/);
+  const cellType = typeMatch ? typeMatch[1] : '';
+
+  if (cell.hasFormula) {
+    const vMatch = full.match(/<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/);
+    const cached = vMatch ? decodeXmlEntities(vMatch[1]).trim() : '';
+    return {
+      colIdx: cell.colIdx,
+      ref: cell.ref,
+      styleId: cell.styleId,
+      hasFormula: true,
+      valueType: 'formula',
+      text: cached,
+    };
+  }
+
+  if (cellType === 's') {
+    const vMatch = full.match(/<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/);
+    const idx = vMatch ? Number(vMatch[1].trim()) : -1;
+    const text = idx >= 0 && idx < sharedStrings.length ? sharedStrings[idx].trim() : '';
+    return {
+      colIdx: cell.colIdx,
+      ref: cell.ref,
+      styleId: cell.styleId,
+      hasFormula: false,
+      valueType: text ? (/^\d{2}-[A-Za-z]{3}-\d{4}$/.test(text) ? 'date' : 'text') : 'empty',
+      text,
+    };
+  }
+
+  if (cellType === 'inlineStr') {
+    const tRx = /<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g;
+    let text = '';
+    let tMatch: RegExpExecArray | null;
+    while ((tMatch = tRx.exec(full)) !== null) {
+      text += decodeXmlEntities(tMatch[1] || '');
+    }
+    const trimmed = text.trim();
+    return {
+      colIdx: cell.colIdx,
+      ref: cell.ref,
+      styleId: cell.styleId,
+      hasFormula: false,
+      valueType: trimmed ? (/^\d{2}-[A-Za-z]{3}-\d{4}$/.test(trimmed) ? 'date' : 'text') : 'empty',
+      text: trimmed,
+    };
+  }
+
+  if (cellType === 'str' || cellType === 'b' || cellType === 'e') {
+    const vMatch = full.match(/<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/);
+    const trimmed = vMatch ? decodeXmlEntities(vMatch[1]).trim() : '';
+    return {
+      colIdx: cell.colIdx,
+      ref: cell.ref,
+      styleId: cell.styleId,
+      hasFormula: false,
+      valueType: trimmed ? 'text' : 'empty',
+      text: trimmed,
+    };
+  }
+
+  // Default OOXML type is numeric
+  const vMatch = full.match(/<v(?:\s[^>]*)?>([\s\S]*?)<\/v>/);
+  const rawNum = vMatch ? decodeXmlEntities(vMatch[1]).trim() : '';
+  return {
+    colIdx: cell.colIdx,
+    ref: cell.ref,
+    styleId: cell.styleId,
+    hasFormula: false,
+    valueType: rawNum ? 'number' : 'empty',
+    text: rawNum,
+  };
+}
+
+function extractSheetDataInner(sheetXml: string): string {
+  const pairMatch = sheetXml.match(/<sheetData\b[^>]*>([\s\S]*?)<\/sheetData>/);
+  return pairMatch ? pairMatch[1] || '' : '';
+}
+
+function extractMergedCellRanges(sheetXml: string): string[] {
+  const ranges: string[] = [];
+  const rx = /<mergeCell\b[^>]*\bref="([^"]+)"[^>]*\/?>/g;
+  let m: RegExpExecArray | null;
+  while ((m = rx.exec(sheetXml)) !== null) {
+    ranges.push(m[1]);
+  }
+  return ranges;
+}
+
+function extractValidationMetadata(sheetXml: string): {
+  hasDataValidations: boolean;
+  dataValidationCount: number;
+  hasX14DataValidations: boolean;
+  x14DataValidationCount: number;
+  x14FormulaRefs: string[];
+} {
+  const dvMatches = sheetXml.match(/<dataValidation\b/g) || [];
+  const x14DvMatches = sheetXml.match(/<x14:dataValidation\b/g) || [];
+  const x14FormulaRefs: string[] = [];
+
+  const x14BlockRx = /<x14:dataValidations\b[\s\S]*?<\/x14:dataValidations>/g;
+  let blockMatch: RegExpExecArray | null;
+  while ((blockMatch = x14BlockRx.exec(sheetXml)) !== null) {
+    const fRx = /<(?:xm:)?f(?:\s[^>]*)?>([\s\S]*?)<\/(?:xm:)?f>/g;
+    let fMatch: RegExpExecArray | null;
+    while ((fMatch = fRx.exec(blockMatch[0])) !== null) {
+      const ref = decodeXmlEntities(fMatch[1] || '').trim();
+      if (ref && !x14FormulaRefs.includes(ref)) {
+        x14FormulaRefs.push(ref);
+      }
+    }
+  }
+
+  return {
+    hasDataValidations: dvMatches.length > 0,
+    dataValidationCount: dvMatches.length,
+    hasX14DataValidations: x14DvMatches.length > 0,
+    x14DataValidationCount: x14DvMatches.length,
+    x14FormulaRefs,
+  };
+}
+
+function getMergedRowSet(mergedRanges: string[]): Set<number> {
+  const rows = new Set<number>();
+  for (const range of mergedRanges) {
+    const m = range.match(/^[A-Z]+(\d+):[A-Z]+(\d+)$/i);
+    if (!m) continue;
+    const rStart = Number(m[1]);
+    const rEnd = Number(m[2]);
+    // Track multi-column banner merges on rows 1..10
+    if (rStart === rEnd && rStart <= 10) {
+      rows.add(rStart);
+    }
+  }
+  return rows;
+}
+
+/**
+ * Inspects columns, sample rows, and formula counts for a specific 1-based headerRow
+ * on a worksheet XML string without mutating anything.
+ */
+export function inspectWorksheetHeadersAtRow(
+  sheetXml: string,
+  sharedStrings: string[],
+  headerRow: number
+): {
+  columns: Gstr1DiscoveredColumn[];
+  sampleRowStart: number;
+  sampleRowEnd: number;
+  sampleRowCount: number;
+  formulaCellCountHeader: number;
+  formulaCellCountData: number;
+  rowCountTotal: number;
+} {
+  const sheetDataInner = extractSheetDataInner(sheetXml);
+  const rowBlocks = parseRowBlocks(sheetDataInner);
+
+  const decodedRowsByNum = new Map<number, DecodedCellValue[]>();
+  let formulaCellCountHeader = 0;
+  let formulaCellCountData = 0;
+  let maxRowNum = 0;
+
+  for (const rb of rowBlocks) {
+    if (rb.rowNum <= 0) continue;
+    if (rb.rowNum > maxRowNum) maxRowNum = rb.rowNum;
+    const cells = parseCellBlocks(rb.innerXml).map((c) => decodeCellXmlValue(c, sharedStrings));
+    decodedRowsByNum.set(rb.rowNum, cells);
+    for (const c of cells) {
+      if (c.hasFormula) {
+        if (rb.rowNum <= headerRow) formulaCellCountHeader++;
+        else formulaCellCountData++;
+      }
+    }
+  }
+
+  const headerCells = decodedRowsByNum.get(headerRow) || [];
+  const maxHeaderCol = headerCells.reduce((acc, c) => (c.text && c.colIdx > acc ? c.colIdx : acc), 0);
+
+  // Inspect data/sample rows strictly below headerRow
+  let sampleRowStart = 0;
+  let sampleRowEnd = 0;
+  let sampleRowCount = 0;
+  const colStyleId = new Map<number, string>();
+  const colHasFormula = new Map<number, boolean>();
+  const colType = new Map<number, Gstr1DiscoveredColumn['detectedSampleType']>();
+  const colPreviews = new Map<number, string[]>();
+
+  const sortedDataRowNums = Array.from(decodedRowsByNum.keys())
+    .filter((r) => r > headerRow)
+    .sort((a, b) => a - b);
+
+  for (const rNum of sortedDataRowNums) {
+    const cells = decodedRowsByNum.get(rNum) || [];
+    const hasNonEmptyData = cells.some((c) => c.text.length > 0 && !c.hasFormula);
+    if (hasNonEmptyData) {
+      if (sampleRowStart === 0) sampleRowStart = rNum;
+      sampleRowEnd = rNum;
+      sampleRowCount++;
+    }
+    for (const c of cells) {
+      if (c.colIdx <= 0) continue;
+      if (c.styleId !== undefined && !colStyleId.has(c.colIdx)) {
+        colStyleId.set(c.colIdx, c.styleId);
+      }
+      if (c.hasFormula) {
+        colHasFormula.set(c.colIdx, true);
+      }
+      if (c.text && !colType.has(c.colIdx)) {
+        colType.set(c.colIdx, c.valueType);
+      }
+      if (c.text && !c.hasFormula) {
+        const list = colPreviews.get(c.colIdx) || [];
+        if (list.length < 2) {
+          list.push(c.text.slice(0, 80));
+          colPreviews.set(c.colIdx, list);
+        }
+      }
+    }
+  }
+
+  const headerTextByCol = new Map<number, string>();
+  for (const c of headerCells) {
+    if (c.colIdx > 0 && c.text) {
+      headerTextByCol.set(c.colIdx, c.text);
+    }
+  }
+
+  const columns: Gstr1DiscoveredColumn[] = [];
+  for (let colIdx = 1; colIdx <= maxHeaderCol; colIdx++) {
+    const rawHeader = headerTextByCol.get(colIdx) || '';
+    if (!rawHeader) continue;
+    columns.push({
+      colIndex: colIdx,
+      colLetter: columnIndexToLetters(colIdx),
+      rawHeader,
+      normalizedHeader: normalizeGstr1Header(rawHeader),
+      ...(colStyleId.get(colIdx) !== undefined ? { sampleStyleId: colStyleId.get(colIdx) } : {}),
+      hasFormulaInDataRows: Boolean(colHasFormula.get(colIdx)),
+      detectedSampleType: colType.get(colIdx) || 'empty',
+      samplePreview: colPreviews.get(colIdx) || [],
+    });
+  }
+
+  return {
+    columns,
+    sampleRowStart,
+    sampleRowEnd,
+    sampleRowCount,
+    formulaCellCountHeader,
+    formulaCellCountData,
+    rowCountTotal: maxRowNum,
+  };
+}
+
+function detectBestHeaderRow(
+  sheetXml: string,
+  sharedStrings: string[],
+  mergedRanges: string[]
+): { headerRow: number; confidence: 'high' | 'medium' | 'low' } {
+  const sheetDataInner = extractSheetDataInner(sheetXml);
+  const rowBlocks = parseRowBlocks(sheetDataInner);
+  const mergedBannerRows = getMergedRowSet(mergedRanges);
+
+  const decodedByRow = new Map<number, DecodedCellValue[]>();
+  for (const rb of rowBlocks) {
+    if (rb.rowNum >= 1 && rb.rowNum <= 12) {
+      decodedByRow.set(
+        rb.rowNum,
+        parseCellBlocks(rb.innerXml).map((c) => decodeCellXmlValue(c, sharedStrings))
+      );
+    }
+  }
+
+  let bestRow = 1;
+  let bestScore = -1;
+  let bestMatchedKnown = 0;
+  let bestTextCount = 0;
+
+  for (let r = 1; r <= 10; r++) {
+    const cells = decodedByRow.get(r);
+    if (!cells || cells.length === 0) continue;
+
+    const formulaCount = cells.filter((c) => c.hasFormula).length;
+    const rawTexts = cells.filter((c) => !c.hasFormula).map((c) => c.text);
+    const { matchedKnownHeaderCount, nonEmptyTextCount } = scoreGstr1HeaderRowTokens(rawTexts);
+
+    if (nonEmptyTextCount === 0) continue;
+
+    let score = matchedKnownHeaderCount * 20 + Math.min(nonEmptyTextCount, 15) * 3;
+
+    // Penalize single-cell merged title banners (e.g. Row 1 "Summary For B2B...")
+    if (mergedBannerRows.has(r) && nonEmptyTextCount <= 2) {
+      score -= 40;
+    }
+    // Penalize summary formula rows (e.g. Row 3 SUM(...) cells)
+    if (formulaCount > 0) {
+      score -= formulaCount * 15;
+    }
+    // Bonus if the row directly above contains summary formulas (classic GSTN Rows 2-3 -> Row 4 pattern)
+    const prevCells = decodedByRow.get(r - 1);
+    if (prevCells && prevCells.some((c) => c.hasFormula)) {
+      score += 8;
+    }
+    // Bonus if the row directly below has non-empty data/sample cells
+    const nextCells = decodedByRow.get(r + 1);
+    if (nextCells && nextCells.some((c) => c.text.length > 0 && !c.hasFormula)) {
+      score += 5;
+    }
+    // Gentle tie-breaker preference for Row 4 only when otherwise tied
+    if (r === 4 && nonEmptyTextCount >= 2) {
+      score += 1;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestRow = r;
+      bestMatchedKnown = matchedKnownHeaderCount;
+      bestTextCount = nonEmptyTextCount;
+    }
+  }
+
+  const confidence: 'high' | 'medium' | 'low' =
+    bestMatchedKnown >= 3 ? 'high' : bestMatchedKnown >= 1 || bestTextCount >= 3 ? 'medium' : 'low';
+
+  return { headerRow: bestRow, confidence };
+}
+
+function detectWorkbookVersionLabel(
+  filename: string,
+  helpSheetPreviewTexts: string[]
+): string {
+  const fromFilename = filename.match(/v(\d+(?:\.\d+)*)/i);
+  if (fromFilename) {
+    return `V${fromFilename[1]}`;
+  }
+  const combinedHelp = helpSheetPreviewTexts.join(' ');
+  const fromHelp = combinedHelp.match(/\b(?:version|ver\.?)\s*v?(\d+(?:\.\d+)+)\b/i);
+  if (fromHelp) {
+    return `V${fromHelp[1]}`;
+  }
+  return 'Custom Official';
+}
+
+/**
+ * Dynamically discovers ALL worksheets, headers, columns, sample rows, formulas,
+ * merged cells, hidden states, and OOXML/x14 validations in any official GSTN .xlsx workbook.
+ * Makes ZERO assumptions about worksheet count or fixed worksheet names.
+ */
+export async function discoverGstr1WorkbookSchema(
+  buffer: Buffer,
+  filename: string
+): Promise<Gstr1DiscoveredWorkbookSchema> {
+  if (!hasXlsxZipSignature(buffer)) {
+    throw new Error(
+      `Uploaded file "${filename}" is not a valid .xlsx Excel workbook (missing ZIP/OOXML signature).`
+    );
+  }
+
+  const inspection = await inspectXlsxOoxmlStructure(buffer);
+  if (!inspection.hasWorkbookXml || !inspection.hasWorkbookRels) {
+    throw new Error(
+      `Uploaded file "${filename}" is missing required Excel OOXML parts (xl/workbook.xml or xl/_rels/workbook.xml.rels).`
+    );
+  }
+
+  const zip = await JSZip.loadAsync(buffer);
+  const sharedStringsEntry = zip.file('xl/sharedStrings.xml');
+  const sharedStrings = sharedStringsEntry
+    ? parseSharedStringsXml(await sharedStringsEntry.async('string'))
+    : [];
+
+  const discoveredSheets: Gstr1DiscoveredSheet[] = [];
+  const helpTexts: string[] = [];
+  const masterLookupPreview: Record<string, string[]> = {};
+
+  for (const meta of inspection.sheetsMeta) {
+    if (!meta.zipPath) continue;
+    const sheetEntry = zip.file(meta.zipPath);
+    if (!sheetEntry) continue;
+    const sheetXml = await sheetEntry.async('string');
+
+    const mergedCellRanges = extractMergedCellRanges(sheetXml);
+    const valMeta = extractValidationMetadata(sheetXml);
+    const { headerRow, confidence } = detectBestHeaderRow(sheetXml, sharedStrings, mergedCellRanges);
+    const inspected = inspectWorksheetHeadersAtRow(sheetXml, sharedStrings, headerRow);
+
+    if (/help|instruction/i.test(meta.sheetName)) {
+      for (const col of inspected.columns) {
+        helpTexts.push(col.rawHeader, ...col.samplePreview);
+      }
+    }
+
+    if (/^master$/i.test(meta.sheetName.trim())) {
+      for (const col of inspected.columns) {
+        if (col.samplePreview.length > 0) {
+          masterLookupPreview[col.rawHeader] = col.samplePreview;
+        }
+      }
+    }
+
+    discoveredSheets.push({
+      sheetName: meta.sheetName,
+      sheetId: meta.sheetId,
+      zipPath: meta.zipPath,
+      orderIndex: meta.orderIndex,
+      visibility: meta.visibility,
+      detectedHeaderRow: headerRow,
+      headerDetectionConfidence: confidence,
+      columns: inspected.columns,
+      sampleRowStart: inspected.sampleRowStart,
+      sampleRowEnd: inspected.sampleRowEnd,
+      sampleRowCount: inspected.sampleRowCount,
+      formulaCellCountHeader: inspected.formulaCellCountHeader,
+      formulaCellCountData: inspected.formulaCellCountData,
+      mergedCellRanges,
+      hasDataValidations: valMeta.hasDataValidations,
+      dataValidationCount: valMeta.dataValidationCount,
+      hasX14DataValidations: valMeta.hasX14DataValidations,
+      x14DataValidationCount: valMeta.x14DataValidationCount,
+      x14FormulaRefs: valMeta.x14FormulaRefs,
+      rowCountTotal: inspected.rowCountTotal,
+    });
+  }
+
+  const fingerprintPayload = discoveredSheets.map((s) => ({
+    sheetName: s.sheetName.trim().toLowerCase(),
+    headerRow: s.detectedHeaderRow,
+    visibility: s.visibility,
+    columns: s.columns.map((c) => `${c.colLetter}:${c.normalizedHeader}`),
+  }));
+  const structureFingerprint = crypto
+    .createHash('sha256')
+    .update(JSON.stringify(fingerprintPayload))
+    .digest('hex');
+
+  return {
+    schemaVersion: 2,
+    detectedVersion: detectWorkbookVersionLabel(filename, helpTexts),
+    structureFingerprint,
+    sheetCount: discoveredSheets.length,
+    sheets: discoveredSheets,
+    hasCalcChain: inspection.hasCalcChain,
+    hasStylesXml: inspection.hasStylesXml,
+    hasSharedStringsXml: inspection.hasSharedStringsXml,
+    ...(Object.keys(masterLookupPreview).length > 0 ? { masterLookupPreview } : {}),
+  };
+}
+
+/**
+ * Re-inspects a single worksheet inside an uploaded .xlsx buffer at a specific
+ * 1-based headerRow for live Master Admin header-row override previews.
+ * Never mutates the workbook binary.
+ */
+export async function reInspectGstr1WorksheetAtRow(
+  buffer: Buffer,
+  sheetName: string,
+  headerRow: number
+): Promise<{
+  sheetName: string;
+  headerRow: number;
+  columns: Gstr1DiscoveredColumn[];
+  sampleRowStart: number;
+  sampleRowEnd: number;
+  sampleRowCount: number;
+  formulaCellCountHeader: number;
+  formulaCellCountData: number;
+  rowCountTotal: number;
+}> {
+  if (!Number.isInteger(headerRow) || headerRow < 1 || headerRow > 50) {
+    throw new Error('Header row must be an integer between 1 and 50.');
+  }
+
+  const inspection = await inspectXlsxOoxmlStructure(buffer);
+  const targetMeta =
+    inspection.sheetsMeta.find((s) => s.sheetName === sheetName) ||
+    inspection.sheetsMeta.find(
+      (s) => s.sheetName.trim().toLowerCase() === sheetName.trim().toLowerCase()
+    );
+
+  if (!targetMeta || !targetMeta.zipPath) {
+    throw new Error(`Worksheet "${sheetName}" was not found in the stored workbook.`);
+  }
+
+  const zip = await JSZip.loadAsync(buffer);
+  const sheetEntry = zip.file(targetMeta.zipPath);
+  if (!sheetEntry) {
+    throw new Error(`Worksheet XML part "${targetMeta.zipPath}" is missing in the stored workbook.`);
+  }
+
+  const sharedStringsEntry = zip.file('xl/sharedStrings.xml');
+  const sharedStrings = sharedStringsEntry
+    ? parseSharedStringsXml(await sharedStringsEntry.async('string'))
+    : [];
+  const sheetXml = await sheetEntry.async('string');
+  const inspected = inspectWorksheetHeadersAtRow(sheetXml, sharedStrings, headerRow);
+
+  return {
+    sheetName: targetMeta.sheetName,
+    headerRow,
+    ...inspected,
+  };
+}
+

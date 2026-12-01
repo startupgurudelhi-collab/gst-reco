@@ -181,9 +181,20 @@ export function Gstr1ExportModal({
           <div className="rounded border border-slate-200 px-4 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2 bg-white">
             <span className="text-slate-600">Official GSTR-1 Base Template:</span>
             {activeTemplate ? (
-              <span className="font-mono font-semibold text-emerald-700">
-                {activeTemplate.filename} ({activeTemplate.version})
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono font-semibold text-emerald-700">
+                  {activeTemplate.filename} ({activeTemplate.version})
+                </span>
+                {summary?.hsnMode && (
+                  <span className="rounded border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-[#0F2544]">
+                    {summary.hsnMode === 'split'
+                      ? 'Split HSN (B2B + B2C)'
+                      : summary.hsnMode === 'single'
+                        ? 'Single HSN'
+                        : 'No HSN Mapped'}
+                  </span>
+                )}
+              </div>
             ) : (
               <span className="font-semibold text-red-700">
                 None Active — Master Admin must upload &amp; activate an official .xlsx template
@@ -245,29 +256,61 @@ export function Gstr1ExportModal({
                 </div>
               </div>
 
-              {/* Worksheet Row Mapping Preview */}
+              {/* Dynamic Worksheet Row Mapping Preview */}
               <div className="rounded border border-slate-200 bg-white overflow-hidden">
-                <div className="px-4 py-2 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-[#0F2544]">
-                  Target Official Worksheet Row Counts (Rate-Wise Aggregated)
+                <div className="px-4 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-[#0F2544]">
+                    Mapped Target Worksheets (Rate-Wise Aggregated)
+                  </span>
+                  {typeof summary.preservedSheetCount === 'number' && (
+                    <span className="text-[11px] text-slate-500 font-mono">
+                      {summary.mappedSheetRowCounts?.length ?? 0} populated ·{' '}
+                      {summary.preservedSheetCount} preserved untouched
+                      {(summary.clearedOnlySheetNames?.length ?? 0) > 0
+                        ? ` · ${summary.clearedOnlySheetNames!.length} cleared only`
+                        : ''}
+                    </span>
+                  )}
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-7 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 text-center text-xs">
-                  {[
-                    { key: 'b2b', label: 'b2b,sez,de', count: summary.sheetRowCounts.b2b },
-                    { key: 'b2cl', label: 'b2cl', count: summary.sheetRowCounts.b2cl },
-                    { key: 'b2cs', label: 'b2cs', count: summary.sheetRowCounts.b2cs },
-                    { key: 'cdnr', label: 'cdnr', count: summary.sheetRowCounts.cdnr },
-                    { key: 'cdnur', label: 'cdnur', count: summary.sheetRowCounts.cdnur },
-                    { key: 'hsn', label: 'hsn', count: summary.sheetRowCounts.hsn },
-                    { key: 'docs', label: 'docs', count: summary.sheetRowCounts.docs },
-                  ].map((item) => (
-                    <div key={item.key} className="p-2.5">
-                      <div className="font-mono text-[11px] text-slate-500">{item.label}</div>
-                      <div className="font-mono font-bold text-base text-[#0F2544] tabular-nums mt-0.5">
-                        {item.count}
+                {summary.mappedSheetRowCounts && summary.mappedSheetRowCounts.length > 0 ? (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-px bg-slate-200 text-center text-xs">
+                    {summary.mappedSheetRowCounts.map((item) => (
+                      <div key={`${item.sheetName}:${item.datasetKey}`} className="bg-white p-2.5">
+                        <div
+                          className="font-mono text-[11px] font-medium text-[#0F2544] truncate"
+                          title={`${item.sheetName} (Header Row ${item.headerRow}) → ${item.displayName}`}
+                        >
+                          {item.sheetName}
+                        </div>
+                        <div className="font-mono font-bold text-base text-[#0F2544] tabular-nums mt-0.5">
+                          {item.rowCount}
+                        </div>
+                        <div className="text-[10px] text-slate-500 truncate">
+                          {item.datasetKey} · Row {item.headerRow}
+                        </div>
                       </div>
-                    </div>
-                  ))}
-                </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-7 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 text-center text-xs">
+                    {[
+                      { key: 'b2b', label: 'b2b,sez,de', count: summary.sheetRowCounts.b2b },
+                      { key: 'b2cl', label: 'b2cl', count: summary.sheetRowCounts.b2cl },
+                      { key: 'b2cs', label: 'b2cs', count: summary.sheetRowCounts.b2cs },
+                      { key: 'cdnr', label: 'cdnr', count: summary.sheetRowCounts.cdnr },
+                      { key: 'cdnur', label: 'cdnur', count: summary.sheetRowCounts.cdnur },
+                      { key: 'hsn', label: 'hsn', count: summary.sheetRowCounts.hsn },
+                      { key: 'docs', label: 'docs', count: summary.sheetRowCounts.docs },
+                    ].map((item) => (
+                      <div key={item.key} className="p-2.5">
+                        <div className="font-mono text-[11px] text-slate-500">{item.label}</div>
+                        <div className="font-mono font-bold text-base text-[#0F2544] tabular-nums mt-0.5">
+                          {item.count}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Blocking Validation Errors */}
