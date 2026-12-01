@@ -399,7 +399,7 @@ export function Gstr1ExportModal({
                       Table 13 (DOCS) — Document Series &amp; Mandatory Gap Review
                     </span>
                     <span className="text-[11px] text-slate-500">
-                      Only confirmed cancellations count toward Cancelled · Total = Cancelled + Net Issued
+                      Total = inclusive serial range (To − From + 1) · Only confirmed cancellations count toward Cancelled
                     </span>
                   </div>
                   <div className="overflow-x-auto">

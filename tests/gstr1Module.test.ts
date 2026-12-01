@@ -3554,20 +3554,21 @@ async function runGstr1ModuleTests() {
       return base;
     };
 
-    // H1. ASR-6615 to ASR-6740 (9 issued invoices) WITHOUT review:
+    // H1. Exact 9 issued invoices across ASR-6615 to ASR-6740 WITHOUT review:
+    //     - Inclusive serial span: Total Number = 6740 - 6615 + 1 = 126 (NEVER shrunk to 9!)
+    //     - Net Issued = 9, Missing serials = 117 across 5 contiguous ranges
     //     - Unverified gaps MUST be marked `pending_review`
     //     - Missing serials MUST NOT automatically become confirmed cancellations (cancelled === 0)
-    //     - Total Number = Cancelled + Net Issued (0 + 9 = 9)
     //     - Export MUST be blocked (`DOCS_GAP_REVIEW_REQUIRED`) until every missing range is reviewed
     const asr9Numbers = [
       'ASR-6615',
-      'ASR-6620',
-      'ASR-6635',
-      'ASR-6650',
-      'ASR-6672',
-      'ASR-6690',
-      'ASR-6710',
-      'ASR-6725',
+      'ASR-6616',
+      'ASR-6617',
+      'ASR-6664',
+      'ASR-6675',
+      'ASR-6686',
+      'ASR-6736',
+      'ASR-6739',
       'ASR-6740',
     ];
     const asr9Invoices = asr9Numbers.map((n) => makeSimpleB2bInv(n));
@@ -3596,7 +3597,7 @@ async function runGstr1ModuleTests() {
       natureOfDocument: 'Invoices for outward supply',
       srNoFrom: 'ASR-6615',
       srNoTo: 'ASR-6740',
-      totalNumber: 9,
+      totalNumber: 126,
       cancelled: 0,
     });
     assert.deepEqual(
@@ -3617,7 +3618,11 @@ async function runGstr1ModuleTests() {
     assert.equal(asr9Review.detectedSpanTotal, 126);
     assert.equal(asr9Review.netIssued, 9);
     assert.equal(asr9Review.cancelled, 0, 'Unverified gaps must NOT auto-count as Cancelled');
-    assert.equal(asr9Review.totalNumber, 9, 'Total Number must equal Cancelled + Net Issued');
+    assert.equal(
+      asr9Review.totalNumber,
+      126,
+      'Total Number must ALWAYS equal inclusive serial range (6740 - 6615 + 1 = 126)'
+    );
     assert.equal(asr9Review.confirmedCancelledCount, 0);
     assert.equal(asr9Review.explicitCancelledRecordCount, 0);
     assert.equal(asr9Review.reviewerConfirmedCancelledGapCount, 0);
@@ -3626,7 +3631,7 @@ async function runGstr1ModuleTests() {
     assert.equal(asr9Review.unrecordedMissingGapCount, 0);
     assert.equal(asr9Review.unusedExcludedGapCount, 0);
     assert.equal(asr9Review.needsReview, true);
-    assert.equal(asr9Review.missingRanges.length, 8);
+    assert.equal(asr9Review.missingRanges.length, 5);
     assert.ok(
       asr9Review.missingRanges.every(
         (r) => r.status === 'pending_review' && r.confirmedCancelledCount === 0
@@ -3634,9 +3639,10 @@ async function runGstr1ModuleTests() {
       'Every unreviewed missing range must be marked pending_review with 0 confirmedCancelledCount'
     );
     assert.equal(asr9Review.missingRanges.reduce((acc, r) => acc + r.count, 0), 117);
-    assert.equal(asr9Review.missingRanges[0].from, 'ASR-6616');
-    assert.equal(asr9Review.missingRanges[0].to, 'ASR-6619');
-    assert.equal(asr9Review.missingRanges[asr9Review.missingRanges.length - 1].to, 'ASR-6739');
+    assert.equal(asr9Review.missingRanges[0].from, 'ASR-6618');
+    assert.equal(asr9Review.missingRanges[0].to, 'ASR-6663');
+    assert.equal(asr9Review.missingRanges[asr9Review.missingRanges.length - 1].from, 'ASR-6737');
+    assert.equal(asr9Review.missingRanges[asr9Review.missingRanges.length - 1].to, 'ASR-6738');
     assert.equal(asr9Review.missingSerialsSample.length, 117);
     assert.equal(asr9Review.hasMoreMissingSerials, false);
 
@@ -3665,7 +3671,7 @@ async function runGstr1ModuleTests() {
       'generateAndSaveGstr1Excel must reject unreviewed DOCS gaps'
     );
 
-    // H1b. Partial review (reviewing 7 of 8 ranges, leaving 1 pending) MUST STILL block export!
+    // H1b. Partial review (reviewing 4 of 5 ranges, leaving ASR-6737..6738 pending) MUST STILL block export!
     const partialReviewPrepared = previewAndValidateGstr1({
       client: client1,
       salesInvoices: asr9Invoices,
@@ -3674,7 +3680,7 @@ async function runGstr1ModuleTests() {
       docsOverrides: [
         {
           seriesKey: asr9Review.seriesKey,
-          rangeDecisions: asr9Review.missingRanges.slice(0, 7).map((r) => ({
+          rangeDecisions: asr9Review.missingRanges.slice(0, 4).map((r) => ({
             rangeKey: r.rangeKey,
             status: 'confirmed_cancelled',
           })),
@@ -3686,11 +3692,11 @@ async function runGstr1ModuleTests() {
       false,
       'Export must remain blocked until EVERY missing range is reviewed'
     );
-    assert.equal(partialReviewPrepared.summary.docsSeriesReview![0].pendingReviewGapCount, 14);
-    assert.equal(partialReviewPrepared.summary.docsSeriesReview![0].cancelled, 103);
-    assert.equal(partialReviewPrepared.summary.docsSeriesReview![0].totalNumber, 112);
+    assert.equal(partialReviewPrepared.summary.docsSeriesReview![0].pendingReviewGapCount, 2);
+    assert.equal(partialReviewPrepared.summary.docsSeriesReview![0].cancelled, 115);
+    assert.equal(partialReviewPrepared.summary.docsSeriesReview![0].totalNumber, 126);
 
-    // H1c. Marking any range as `unrecorded_missing` MUST block export and contribute 0 to Cancelled!
+    // H1c. Marking any range as `unrecorded_missing` MUST block export, keep Total=126, and contribute 0 to Cancelled!
     const unrecordedPrepared = previewAndValidateGstr1({
       client: client1,
       salesInvoices: asr9Invoices,
@@ -3713,10 +3719,10 @@ async function runGstr1ModuleTests() {
       )
     );
     assert.equal(unrecordedPrepared.docsRows[0].cancelled, 0);
-    assert.equal(unrecordedPrepared.docsRows[0].totalNumber, 9);
+    assert.equal(unrecordedPrepared.docsRows[0].totalNumber, 126);
 
-    // H1d. Once reviewer explicitly confirms ALL 8 missing ranges as `confirmed_cancelled`:
-    //      Total = 126, Cancelled = 117, Net Issued = 9, canExport = true, written to `.xlsx`!
+    // H1d. Once reviewer explicitly confirms ALL 5 missing ranges (117 serials) as `confirmed_cancelled`:
+    //      Total = 126, Cancelled = 117, Net Issued = 9, canExport = true — verified in BOTH V2.0 and V2.2 XLSX!
     const asr9AllConfirmed = previewAndValidateGstr1({
       client: client1,
       salesInvoices: asr9Invoices,
@@ -3742,6 +3748,7 @@ async function runGstr1ModuleTests() {
     });
     assert.equal(asr9AllConfirmed.summary.docsSeriesReview![0].pendingReviewGapCount, 0);
     assert.equal(asr9AllConfirmed.summary.docsSeriesReview![0].confirmedCancelledCount, 117);
+    assert.equal(asr9AllConfirmed.summary.docsSeriesReview![0].netIssued, 9);
 
     const asr9XlsxBuf = await populateGstr1TemplateWorkbook({
       templateBuffer: official21Buf,
@@ -3757,8 +3764,9 @@ async function runGstr1ModuleTests() {
     assert.equal(wsAsr9Docs.getRow(5).getCell(4).value, 126);
     assert.equal(wsAsr9Docs.getRow(5).getCell(5).value, 117);
 
-    // H1e. When reviewer marks ALL missing ranges as `unused_unissued`:
-    //      Unused/unissued numbers MUST NOT be reported as cancelled (Cancelled=0, Total=9, Net=9)!
+    // H1e. When reviewer marks ALL 117 missing serials as `unused_unissued`:
+    //      Unused/unissued numbers MUST NOT be reported as cancelled (Cancelled = 0),
+    //      AND Total Number MUST REMAIN 126 (inclusive span 6740 - 6615 + 1) in BOTH summary AND actual generated XLSX!
     const asr9AllUnused = previewAndValidateGstr1({
       client: client1,
       salesInvoices: asr9Invoices,
@@ -3779,14 +3787,87 @@ async function runGstr1ModuleTests() {
       natureOfDocument: 'Invoices for outward supply',
       srNoFrom: 'ASR-6615',
       srNoTo: 'ASR-6740',
-      totalNumber: 9,
+      totalNumber: 126,
       cancelled: 0,
     });
     assert.equal(asr9AllUnused.summary.docsSeriesReview![0].unusedExcludedGapCount, 117);
     assert.equal(asr9AllUnused.summary.docsSeriesReview![0].confirmedCancelledCount, 0);
+    assert.equal(asr9AllUnused.summary.docsSeriesReview![0].netIssued, 9);
     assert.ok(
       asr9AllUnused.summary.warnings.some((w) => w.code === 'DOCS_GAP_REVIEW_EXCLUDED')
     );
+
+    // Inspect actual generated V2.0 XLSX with unused_unissued -> Total=126, Cancelled=0!
+    const asr9UnusedXlsxBuf = await populateGstr1TemplateWorkbook({
+      templateBuffer: official21Buf,
+      template: tplOfficial21,
+      prepared: asr9AllUnused,
+    });
+    const wbAsr9Unused = new ExcelJS.Workbook();
+    await wbAsr9Unused.xlsx.load(asr9UnusedXlsxBuf as unknown as ArrayBuffer);
+    const wsAsr9UnusedDocs = wbAsr9Unused.getWorksheet('docs')!;
+    assert.equal(wsAsr9UnusedDocs.getRow(5).getCell(1).value, 'Invoices for outward supply');
+    assert.equal(wsAsr9UnusedDocs.getRow(5).getCell(2).value, 'ASR-6615');
+    assert.equal(wsAsr9UnusedDocs.getRow(5).getCell(3).value, 'ASR-6740');
+    assert.equal(wsAsr9UnusedDocs.getRow(5).getCell(4).value, 126);
+    assert.equal(wsAsr9UnusedDocs.getRow(5).getCell(5).value, 0);
+
+    // H1f. Verify the EXACT SAME 9 invoices on V2.2 split-HSN template workbook (both Confirmed=117 AND Unused/Cancelled=0)!
+    const asr9V22AllConfirmed = previewAndValidateGstr1({
+      client: client1,
+      salesInvoices: asr9Invoices,
+      creditDebitNotes: [],
+      activeTemplate: previewV22Json.activeTemplate,
+      docsOverrides: [
+        {
+          seriesKey: asr9Review.seriesKey,
+          rangeDecisions: asr9Review.missingRanges.map((r) => ({
+            rangeKey: r.rangeKey,
+            status: 'confirmed_cancelled',
+          })),
+        },
+      ],
+    });
+    const asr9V22ConfirmedBuf = await populateGstr1TemplateWorkbook({
+      templateBuffer: v22Phase2Buf,
+      template: previewV22Json.activeTemplate,
+      prepared: asr9V22AllConfirmed,
+    });
+    const wbAsr9V22Confirmed = new ExcelJS.Workbook();
+    await wbAsr9V22Confirmed.xlsx.load(asr9V22ConfirmedBuf as unknown as ArrayBuffer);
+    const wsV22ConfDocs = wbAsr9V22Confirmed.getWorksheet('docs')!;
+    assert.equal(wsV22ConfDocs.getRow(5).getCell(2).value, 'ASR-6615');
+    assert.equal(wsV22ConfDocs.getRow(5).getCell(3).value, 'ASR-6740');
+    assert.equal(wsV22ConfDocs.getRow(5).getCell(4).value, 126);
+    assert.equal(wsV22ConfDocs.getRow(5).getCell(5).value, 117);
+
+    const asr9V22AllUnused = previewAndValidateGstr1({
+      client: client1,
+      salesInvoices: asr9Invoices,
+      creditDebitNotes: [],
+      activeTemplate: previewV22Json.activeTemplate,
+      docsOverrides: [
+        {
+          seriesKey: asr9Review.seriesKey,
+          rangeDecisions: asr9Review.missingRanges.map((r) => ({
+            rangeKey: r.rangeKey,
+            status: 'unused_unissued',
+          })),
+        },
+      ],
+    });
+    const asr9V22UnusedBuf = await populateGstr1TemplateWorkbook({
+      templateBuffer: v22Phase2Buf,
+      template: previewV22Json.activeTemplate,
+      prepared: asr9V22AllUnused,
+    });
+    const wbAsr9V22Unused = new ExcelJS.Workbook();
+    await wbAsr9V22Unused.xlsx.load(asr9V22UnusedBuf as unknown as ArrayBuffer);
+    const wsV22UnusedDocs = wbAsr9V22Unused.getWorksheet('docs')!;
+    assert.equal(wsV22UnusedDocs.getRow(5).getCell(2).value, 'ASR-6615');
+    assert.equal(wsV22UnusedDocs.getRow(5).getCell(3).value, 'ASR-6740');
+    assert.equal(wsV22UnusedDocs.getRow(5).getCell(4).value, 126);
+    assert.equal(wsV22UnusedDocs.getRow(5).getCell(5).value, 0);
 
     // H2. Multiple invoice prefixes MUST remain strictly separate series (never combined)
     const multiPrefixUnreviewed = previewAndValidateGstr1({
@@ -3865,7 +3946,7 @@ async function runGstr1ModuleTests() {
         natureOfDocument: 'Invoices for outward supply',
         srNoFrom: 'INV/26-27/001',
         srNoTo: 'INV/26-27/003',
-        totalNumber: 2,
+        totalNumber: 3,
         cancelled: 0,
       }
     );
@@ -3954,7 +4035,7 @@ async function runGstr1ModuleTests() {
       natureOfDocument: 'Invoices for outward supply',
       srNoFrom: 'ASR-101',
       srNoTo: 'ASR-110',
-      totalNumber: 6,
+      totalNumber: 10,
       cancelled: 2,
     });
     assert.equal(multiGapAnalysis.reviews[0].netIssued, 4);
@@ -3962,7 +4043,7 @@ async function runGstr1ModuleTests() {
     assert.equal(multiGapAnalysis.reviews[0].pendingReviewGapCount, 0);
     assert.equal(multiGapAnalysis.reviews[0].needsReview, false);
 
-    // H6. Duplicate invoice numbers MUST NOT inflate Net Issued or break Total = Cancelled + Net Issued
+    // H6. Duplicate invoice numbers MUST NOT inflate Net Issued or break inclusive Total Number
     const dupDocsAnalysis = buildDocsSeriesAnalysis({
       natureOfDocument: 'Invoices for outward supply',
       issuedDocuments: [
@@ -3977,15 +4058,12 @@ async function runGstr1ModuleTests() {
       natureOfDocument: 'Invoices for outward supply',
       srNoFrom: 'ASR-6615',
       srNoTo: 'ASR-6618',
-      totalNumber: 2,
+      totalNumber: 4,
       cancelled: 0,
     });
     assert.equal(dupDocsAnalysis.reviews[0].netIssued, 2);
     assert.equal(dupDocsAnalysis.reviews[0].pendingReviewGapCount, 2);
-    assert.equal(
-      dupDocsAnalysis.rows[0].totalNumber,
-      dupDocsAnalysis.rows[0].cancelled + dupDocsAnalysis.reviews[0].netIssued
-    );
+    assert.equal(dupDocsAnalysis.rows[0].totalNumber, 4);
 
     // H7. Different Financial Years MUST NEVER be combined into a cross-FY gap
     const crossFyPrepared = previewAndValidateGstr1({
@@ -4017,6 +4095,7 @@ async function runGstr1ModuleTests() {
     });
 
     // H8. Explicit cancellation records + partial confirmed cancellation range override preservation
+    //     Note: ASR-6615, 6616, 6617 are issued; explicit cancellations are ASR-6618 & ASR-6619 (inside first gap)!
     const explicitPlusPartialInit = previewAndValidateGstr1({
       client: client1,
       salesInvoices: asr9Invoices,
@@ -4025,24 +4104,24 @@ async function runGstr1ModuleTests() {
       cancelledDocuments: [
         {
           natureOfDocument: 'Invoices for outward supply',
-          documentNumber: 'ASR-6616',
+          documentNumber: 'ASR-6618',
           financialYear: '2026-27',
         },
         {
           natureOfDocument: 'Invoices for outward supply',
-          documentNumber: 'ASR-6617',
+          documentNumber: 'ASR-6619',
           financialYear: '2026-27',
         },
       ],
     });
-    // Before review: explicit 2 cancellations are ALREADY preserved in Cancelled, remaining 115 pending block export!
+    // Before review: explicit 2 cancellations are ALREADY preserved in Cancelled, Total remains 126, remaining 115 pending block export!
     assert.equal(explicitPlusPartialInit.summary.canExport, false);
     assert.equal(explicitPlusPartialInit.docsRows[0].cancelled, 2);
-    assert.equal(explicitPlusPartialInit.docsRows[0].totalNumber, 11);
+    assert.equal(explicitPlusPartialInit.docsRows[0].totalNumber, 126);
     assert.equal(explicitPlusPartialInit.summary.docsSeriesReview![0].pendingReviewGapCount, 115);
 
-    // Reviewer marks range 1 (ASR-6618..6619, count 2) confirmed_cancelled, range 2 (ASR-6621..6634, count 14) partial 6 cancelled + 8 unused, and remaining ranges unused_unissued
-    // Expected: explicit 2 + reviewer 8 = 10 cancelled, 9 net issued, 19 total, 107 unused excluded!
+    // Reviewer marks range 1 (ASR-6620..6663, count 44) partial 6 cancelled + 38 unused, range 2 (ASR-6665..6674, count 10) confirmed_cancelled, and remaining ranges unused_unissued
+    // Expected: explicit 2 + reviewer 16 = 18 cancelled, 9 net issued, Total = 126 (inclusive), 99 unused excluded!
     const expInitRanges = explicitPlusPartialInit.summary.docsSeriesReview![0].missingRanges;
     const explicitPlusPartialReviewed = previewAndValidateGstr1({
       client: client1,
@@ -4052,12 +4131,12 @@ async function runGstr1ModuleTests() {
       cancelledDocuments: [
         {
           natureOfDocument: 'Invoices for outward supply',
-          documentNumber: 'ASR-6616',
+          documentNumber: 'ASR-6618',
           financialYear: '2026-27',
         },
         {
           natureOfDocument: 'Invoices for outward supply',
-          documentNumber: 'ASR-6617',
+          documentNumber: 'ASR-6619',
           financialYear: '2026-27',
         },
       ],
@@ -4066,9 +4145,9 @@ async function runGstr1ModuleTests() {
           seriesKey: asr9Review.seriesKey,
           rangeDecisions: expInitRanges.map((r, idx) =>
             idx === 0
-              ? { rangeKey: r.rangeKey, status: 'confirmed_cancelled' }
+              ? { rangeKey: r.rangeKey, status: 'confirmed_cancelled', confirmedCancelledCount: 6 }
               : idx === 1
-                ? { rangeKey: r.rangeKey, status: 'confirmed_cancelled', confirmedCancelledCount: 6 }
+                ? { rangeKey: r.rangeKey, status: 'confirmed_cancelled' }
                 : { rangeKey: r.rangeKey, status: 'unused_unissued' }
           ),
         },
@@ -4079,17 +4158,17 @@ async function runGstr1ModuleTests() {
       natureOfDocument: 'Invoices for outward supply',
       srNoFrom: 'ASR-6615',
       srNoTo: 'ASR-6740',
-      totalNumber: 19,
-      cancelled: 10,
+      totalNumber: 126,
+      cancelled: 18,
     });
     const expRev = explicitPlusPartialReviewed.summary.docsSeriesReview![0];
     assert.equal(expRev.explicitCancelledRecordCount, 2);
-    assert.equal(expRev.reviewerConfirmedCancelledGapCount, 8);
-    assert.equal(expRev.confirmedCancelledCount, 10);
-    assert.equal(expRev.unusedExcludedGapCount, 107);
+    assert.equal(expRev.reviewerConfirmedCancelledGapCount, 16);
+    assert.equal(expRev.confirmedCancelledCount, 18);
+    assert.equal(expRev.unusedExcludedGapCount, 99);
     assert.equal(expRev.pendingReviewGapCount, 0);
 
-    // Even when ALL remaining gaps are marked unused_unissued, explicit cancellation records (2) remain preserved!
+    // Even when ALL remaining gaps are marked unused_unissued, explicit cancellation records (2) remain preserved & Total = 126 in actual XLSX!
     const explicitOnlyUnused = previewAndValidateGstr1({
       client: client1,
       salesInvoices: asr9Invoices,
@@ -4098,12 +4177,12 @@ async function runGstr1ModuleTests() {
       cancelledDocuments: [
         {
           natureOfDocument: 'Invoices for outward supply',
-          documentNumber: 'ASR-6616',
+          documentNumber: 'ASR-6618',
           financialYear: '2026-27',
         },
         {
           natureOfDocument: 'Invoices for outward supply',
-          documentNumber: 'ASR-6617',
+          documentNumber: 'ASR-6619',
           financialYear: '2026-27',
         },
       ],
@@ -4122,9 +4201,19 @@ async function runGstr1ModuleTests() {
       natureOfDocument: 'Invoices for outward supply',
       srNoFrom: 'ASR-6615',
       srNoTo: 'ASR-6740',
-      totalNumber: 11,
+      totalNumber: 126,
       cancelled: 2,
     });
+    const explicitOnlyUnusedXlsxBuf = await populateGstr1TemplateWorkbook({
+      templateBuffer: official21Buf,
+      template: tplOfficial21,
+      prepared: explicitOnlyUnused,
+    });
+    const wbExplicitOnlyUnused = new ExcelJS.Workbook();
+    await wbExplicitOnlyUnused.xlsx.load(explicitOnlyUnusedXlsxBuf as unknown as ArrayBuffer);
+    const wsExplicitDocs = wbExplicitOnlyUnused.getWorksheet('docs')!;
+    assert.equal(wsExplicitDocs.getRow(5).getCell(4).value, 126);
+    assert.equal(wsExplicitDocs.getRow(5).getCell(5).value, 2);
 
     // H9. End-to-End HTTP Preview vs Export Validation Parity on a gapped period (11/2026)
     await storage.updateDb((state) => {
@@ -4134,7 +4223,7 @@ async function runGstr1ModuleTests() {
       );
     });
 
-    // 1. Unreviewed HTTP Preview -> canExport: false, cancelled: 0, totalNumber: 2, DOCS_GAP_REVIEW_REQUIRED
+    // 1. Unreviewed HTTP Preview -> canExport: false, cancelled: 0, totalNumber: 5 (inclusive span!), DOCS_GAP_REVIEW_REQUIRED
     const httpUnrevPrevRes = await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/preview`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
@@ -4162,7 +4251,7 @@ async function runGstr1ModuleTests() {
     const gapSeries = httpUnrevPrevJson.summary.docsSeriesReview[0];
     assert.equal(gapSeries.cancelled, 0);
     assert.equal(gapSeries.netIssued, 2);
-    assert.equal(gapSeries.totalNumber, 2);
+    assert.equal(gapSeries.totalNumber, 5);
     assert.equal(gapSeries.pendingReviewGapCount, 3);
     assert.equal(gapSeries.missingRanges[0].rangeKey, 'GAP-102..GAP-104');
     assert.equal(gapSeries.missingRanges[0].status, 'pending_review');
@@ -4260,7 +4349,7 @@ async function runGstr1ModuleTests() {
     assert.equal(wsConfGapDocs.getRow(5).getCell(4).value, 5);
     assert.equal(wsConfGapDocs.getRow(5).getCell(5).value, 3);
 
-    // 5. HTTP Export with `unused_unissued` -> writes Total=2, Cancelled=0 (unused NOT reported as cancelled!)
+    // 5. HTTP Export with `unused_unissued` -> writes Total=5 (inclusive span!), Cancelled=0 (unused NOT reported as cancelled!)
     const unusedOverrides = [
       {
         seriesKey: gapSeries.seriesKey,
@@ -4289,7 +4378,7 @@ async function runGstr1ModuleTests() {
       Buffer.from(await unusedDlRes.arrayBuffer()) as unknown as ArrayBuffer
     );
     const wsUnusedGapDocs = wbUnusedGap.getWorksheet('docs')!;
-    assert.equal(wsUnusedGapDocs.getRow(5).getCell(4).value, 2);
+    assert.equal(wsUnusedGapDocs.getRow(5).getCell(4).value, 5);
     assert.equal(wsUnusedGapDocs.getRow(5).getCell(5).value, 0);
 
     console.log(

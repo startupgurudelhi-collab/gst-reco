@@ -299,7 +299,9 @@ const VALID_DOCS_GAP_STATUSES = new Set<Gstr1DocsGapStatus>([
  * - Only explicit cancellation records and missing ranges explicitly assigned `confirmed_cancelled`
  *   by a reviewer contribute to `cancelled`.
  * - Missing ranges marked `unused_unissued` (and unreviewed/unrecorded gaps) contribute 0 to `cancelled`.
- * - `totalNumber === cancelled + netIssued` ALWAYS holds.
+ * - `totalNumber` ALWAYS equals the inclusive document serial span (`lastSeq - firstSeq + 1`) for
+ *   numeric series; never shrink `totalNumber` to `netIssued + cancelled`.
+ * - `netIssued` equals the count of unique actual issued documents.
  * - Strictly isolates series by (natureOfDocument, financialYear, normalizedPrefix); never merges
  *   different prefixes, document natures, or different financial years.
  * - Preserves actual document numbers verbatim and deduplicates by numeric serial.
@@ -563,8 +565,9 @@ export function buildDocsSeriesAnalysis(params: {
       explicitCancelledRecordCount + reviewerConfirmedCancelledGapCount;
     const cancelled = confirmedCancelledCount;
 
-    // Strict invariant: Total Number === Cancelled + Net Issued
-    const totalNumber = netIssued + cancelled;
+    // Inclusive serial span: Total Number ALWAYS equals lastSeq - firstSeq + 1
+    // (never shrunk to netIssued + cancelled).
+    const totalNumber = detectedSpanTotal;
 
     const needsReview = pendingReviewGapCount > 0 || unrecordedMissingGapCount > 0;
     const isOverridden = missingRanges.some((r) => r.status !== 'pending_review');
