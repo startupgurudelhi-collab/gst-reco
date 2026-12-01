@@ -3506,8 +3506,794 @@ async function runGstr1ModuleTests() {
       'Zero quantity must remain 0 in V2.2 split HSN(B2C)'
     );
 
+    // -------------------------------------------------------------------------
+    // PART H: Table 13 (DOCS) Safety Audit — Pending Review Blocker, Confirmed-Only
+    // Cancellations, Unused/Unissued Exclusion, Prefix/FY Isolation, Duplicate Safety
+    // & Preview/Export Validation Parity
+    // -------------------------------------------------------------------------
+    const { buildDocsSeriesAnalysis } = await import('../src/server/gstr1Converter.ts');
+
+    const makeSimpleB2bInv = (
+      invoiceNumber: string,
+      financialYear = '2026-27',
+      returnPeriod = '10/2026',
+      invoiceDate = '2026-10-12'
+    ): ExtractedInvoice => {
+      const base = makeSalesInvoice(client1, {
+        invoiceNumber,
+        financialYear,
+        returnPeriod,
+        invoiceDate,
+        receiverGstin: '09AAQFK8058G1ZQ',
+        receiverName: 'KS EXPORT',
+        placeOfSupply: '09',
+        taxTreatment: 'inter',
+        items: [
+          {
+            id: `doc-gap-${invoiceNumber}-${financialYear}`,
+            slNo: 1,
+            description: 'Agency Charges',
+            hsnCode: '996712',
+            quantity: '1',
+            units: 'NOS',
+            rate: '1000.00',
+            discount: '0.00',
+            taxableValue: '1000.00',
+            gstRate: '18',
+            cgstRate: '0',
+            cgstAmount: '0.00',
+            sgstRate: '0',
+            sgstAmount: '0.00',
+            igstRate: '18',
+            igstAmount: '180.00',
+            cessAmount: '0.00',
+            lineTotal: '1180.00',
+          },
+        ],
+      });
+      return base;
+    };
+
+    // H1. ASR-6615 to ASR-6740 (9 issued invoices) WITHOUT review:
+    //     - Unverified gaps MUST be marked `pending_review`
+    //     - Missing serials MUST NOT automatically become confirmed cancellations (cancelled === 0)
+    //     - Total Number = Cancelled + Net Issued (0 + 9 = 9)
+    //     - Export MUST be blocked (`DOCS_GAP_REVIEW_REQUIRED`) until every missing range is reviewed
+    const asr9Numbers = [
+      'ASR-6615',
+      'ASR-6620',
+      'ASR-6635',
+      'ASR-6650',
+      'ASR-6672',
+      'ASR-6690',
+      'ASR-6710',
+      'ASR-6725',
+      'ASR-6740',
+    ];
+    const asr9Invoices = asr9Numbers.map((n) => makeSimpleB2bInv(n));
+    const asr9OriginalNumbers = asr9Invoices.map((i) => i.invoiceNumber);
+
+    const asr9Unreviewed = previewAndValidateGstr1({
+      client: client1,
+      salesInvoices: asr9Invoices,
+      creditDebitNotes: [],
+      activeTemplate: tplOfficial21,
+    });
+    assert.equal(
+      asr9Unreviewed.summary.canExport,
+      false,
+      'Unreviewed missing serial gaps MUST block GSTR-1 export'
+    );
+    const asr9Blocker = asr9Unreviewed.summary.blockingErrors.find(
+      (e) => e.code === 'DOCS_GAP_REVIEW_REQUIRED'
+    );
+    assert.ok(asr9Blocker, 'DOCS_GAP_REVIEW_REQUIRED blocking error must be emitted');
+    assert.match(asr9Blocker.message, /117 missing serial/i);
+    assert.match(asr9Blocker.message, /pending review/i);
+
+    assert.equal(asr9Unreviewed.docsRows.length, 1);
+    assert.deepEqual(asr9Unreviewed.docsRows[0], {
+      natureOfDocument: 'Invoices for outward supply',
+      srNoFrom: 'ASR-6615',
+      srNoTo: 'ASR-6740',
+      totalNumber: 9,
+      cancelled: 0,
+    });
+    assert.deepEqual(
+      asr9Invoices.map((i) => i.invoiceNumber),
+      asr9OriginalNumbers,
+      'Actual invoice numbers must NEVER be renumbered or mutated'
+    );
+    assert.deepEqual(
+      asr9Unreviewed.b2bRows.map((r) => r.invoiceNumber),
+      asr9OriginalNumbers,
+      'B2B rows must preserve actual invoice numbers verbatim'
+    );
+
+    const asr9Review = asr9Unreviewed.summary.docsSeriesReview?.[0];
+    assert.ok(asr9Review, 'docsSeriesReview must be present on conversion summary');
+    assert.equal(asr9Review.srNoFrom, 'ASR-6615');
+    assert.equal(asr9Review.srNoTo, 'ASR-6740');
+    assert.equal(asr9Review.detectedSpanTotal, 126);
+    assert.equal(asr9Review.netIssued, 9);
+    assert.equal(asr9Review.cancelled, 0, 'Unverified gaps must NOT auto-count as Cancelled');
+    assert.equal(asr9Review.totalNumber, 9, 'Total Number must equal Cancelled + Net Issued');
+    assert.equal(asr9Review.confirmedCancelledCount, 0);
+    assert.equal(asr9Review.explicitCancelledRecordCount, 0);
+    assert.equal(asr9Review.reviewerConfirmedCancelledGapCount, 0);
+    assert.equal(asr9Review.unverifiedGapCount, 117);
+    assert.equal(asr9Review.pendingReviewGapCount, 117);
+    assert.equal(asr9Review.unrecordedMissingGapCount, 0);
+    assert.equal(asr9Review.unusedExcludedGapCount, 0);
+    assert.equal(asr9Review.needsReview, true);
+    assert.equal(asr9Review.missingRanges.length, 8);
+    assert.ok(
+      asr9Review.missingRanges.every(
+        (r) => r.status === 'pending_review' && r.confirmedCancelledCount === 0
+      ),
+      'Every unreviewed missing range must be marked pending_review with 0 confirmedCancelledCount'
+    );
+    assert.equal(asr9Review.missingRanges.reduce((acc, r) => acc + r.count, 0), 117);
+    assert.equal(asr9Review.missingRanges[0].from, 'ASR-6616');
+    assert.equal(asr9Review.missingRanges[0].to, 'ASR-6619');
+    assert.equal(asr9Review.missingRanges[asr9Review.missingRanges.length - 1].to, 'ASR-6739');
+    assert.equal(asr9Review.missingSerialsSample.length, 117);
+    assert.equal(asr9Review.hasMoreMissingSerials, false);
+
+    // Direct workbook population AND generateAndSaveGstr1Excel MUST BOTH refuse unreviewed gaps!
+    await assert.rejects(
+      () =>
+        populateGstr1TemplateWorkbook({
+          templateBuffer: official21Buf,
+          template: tplOfficial21,
+          prepared: asr9Unreviewed,
+        }),
+      /pending review/i,
+      'populateGstr1TemplateWorkbook must reject unreviewed DOCS gaps'
+    );
+    await assert.rejects(
+      () =>
+        generateAndSaveGstr1Excel({
+          client: client1,
+          financialYear: '2026-27',
+          returnPeriod: '10/2026',
+          salesInvoices: asr9Invoices,
+          creditDebitNotes: [],
+          activeTemplate: tplOfficial21,
+        }),
+      /pending review/i,
+      'generateAndSaveGstr1Excel must reject unreviewed DOCS gaps'
+    );
+
+    // H1b. Partial review (reviewing 7 of 8 ranges, leaving 1 pending) MUST STILL block export!
+    const partialReviewPrepared = previewAndValidateGstr1({
+      client: client1,
+      salesInvoices: asr9Invoices,
+      creditDebitNotes: [],
+      activeTemplate: tplOfficial21,
+      docsOverrides: [
+        {
+          seriesKey: asr9Review.seriesKey,
+          rangeDecisions: asr9Review.missingRanges.slice(0, 7).map((r) => ({
+            rangeKey: r.rangeKey,
+            status: 'confirmed_cancelled',
+          })),
+        },
+      ],
+    });
+    assert.equal(
+      partialReviewPrepared.summary.canExport,
+      false,
+      'Export must remain blocked until EVERY missing range is reviewed'
+    );
+    assert.equal(partialReviewPrepared.summary.docsSeriesReview![0].pendingReviewGapCount, 14);
+    assert.equal(partialReviewPrepared.summary.docsSeriesReview![0].cancelled, 103);
+    assert.equal(partialReviewPrepared.summary.docsSeriesReview![0].totalNumber, 112);
+
+    // H1c. Marking any range as `unrecorded_missing` MUST block export and contribute 0 to Cancelled!
+    const unrecordedPrepared = previewAndValidateGstr1({
+      client: client1,
+      salesInvoices: asr9Invoices,
+      creditDebitNotes: [],
+      activeTemplate: tplOfficial21,
+      docsOverrides: [
+        {
+          seriesKey: asr9Review.seriesKey,
+          rangeDecisions: asr9Review.missingRanges.map((r, idx) => ({
+            rangeKey: r.rangeKey,
+            status: idx === 0 ? 'unrecorded_missing' : 'unused_unissued',
+          })),
+        },
+      ],
+    });
+    assert.equal(unrecordedPrepared.summary.canExport, false);
+    assert.ok(
+      unrecordedPrepared.summary.blockingErrors.some(
+        (e) => e.code === 'DOCS_MISSING_INVOICES_UNRECORDED'
+      )
+    );
+    assert.equal(unrecordedPrepared.docsRows[0].cancelled, 0);
+    assert.equal(unrecordedPrepared.docsRows[0].totalNumber, 9);
+
+    // H1d. Once reviewer explicitly confirms ALL 8 missing ranges as `confirmed_cancelled`:
+    //      Total = 126, Cancelled = 117, Net Issued = 9, canExport = true, written to `.xlsx`!
+    const asr9AllConfirmed = previewAndValidateGstr1({
+      client: client1,
+      salesInvoices: asr9Invoices,
+      creditDebitNotes: [],
+      activeTemplate: tplOfficial21,
+      docsOverrides: [
+        {
+          seriesKey: asr9Review.seriesKey,
+          rangeDecisions: asr9Review.missingRanges.map((r) => ({
+            rangeKey: r.rangeKey,
+            status: 'confirmed_cancelled',
+          })),
+        },
+      ],
+    });
+    assert.equal(asr9AllConfirmed.summary.canExport, true);
+    assert.deepEqual(asr9AllConfirmed.docsRows[0], {
+      natureOfDocument: 'Invoices for outward supply',
+      srNoFrom: 'ASR-6615',
+      srNoTo: 'ASR-6740',
+      totalNumber: 126,
+      cancelled: 117,
+    });
+    assert.equal(asr9AllConfirmed.summary.docsSeriesReview![0].pendingReviewGapCount, 0);
+    assert.equal(asr9AllConfirmed.summary.docsSeriesReview![0].confirmedCancelledCount, 117);
+
+    const asr9XlsxBuf = await populateGstr1TemplateWorkbook({
+      templateBuffer: official21Buf,
+      template: tplOfficial21,
+      prepared: asr9AllConfirmed,
+    });
+    const wbAsr9 = new ExcelJS.Workbook();
+    await wbAsr9.xlsx.load(asr9XlsxBuf as unknown as ArrayBuffer);
+    const wsAsr9Docs = wbAsr9.getWorksheet('docs')!;
+    assert.equal(wsAsr9Docs.getRow(5).getCell(1).value, 'Invoices for outward supply');
+    assert.equal(wsAsr9Docs.getRow(5).getCell(2).value, 'ASR-6615');
+    assert.equal(wsAsr9Docs.getRow(5).getCell(3).value, 'ASR-6740');
+    assert.equal(wsAsr9Docs.getRow(5).getCell(4).value, 126);
+    assert.equal(wsAsr9Docs.getRow(5).getCell(5).value, 117);
+
+    // H1e. When reviewer marks ALL missing ranges as `unused_unissued`:
+    //      Unused/unissued numbers MUST NOT be reported as cancelled (Cancelled=0, Total=9, Net=9)!
+    const asr9AllUnused = previewAndValidateGstr1({
+      client: client1,
+      salesInvoices: asr9Invoices,
+      creditDebitNotes: [],
+      activeTemplate: tplOfficial21,
+      docsOverrides: [
+        {
+          seriesKey: asr9Review.seriesKey,
+          rangeDecisions: asr9Review.missingRanges.map((r) => ({
+            rangeKey: r.rangeKey,
+            status: 'unused_unissued',
+          })),
+        },
+      ],
+    });
+    assert.equal(asr9AllUnused.summary.canExport, true);
+    assert.deepEqual(asr9AllUnused.docsRows[0], {
+      natureOfDocument: 'Invoices for outward supply',
+      srNoFrom: 'ASR-6615',
+      srNoTo: 'ASR-6740',
+      totalNumber: 9,
+      cancelled: 0,
+    });
+    assert.equal(asr9AllUnused.summary.docsSeriesReview![0].unusedExcludedGapCount, 117);
+    assert.equal(asr9AllUnused.summary.docsSeriesReview![0].confirmedCancelledCount, 0);
+    assert.ok(
+      asr9AllUnused.summary.warnings.some((w) => w.code === 'DOCS_GAP_REVIEW_EXCLUDED')
+    );
+
+    // H2. Multiple invoice prefixes MUST remain strictly separate series (never combined)
+    const multiPrefixUnreviewed = previewAndValidateGstr1({
+      client: client1,
+      salesInvoices: [
+        makeSimpleB2bInv('ASR-6615'),
+        makeSimpleB2bInv('ASR-6620'), // 4 missing pending
+        makeSimpleB2bInv('INV/26-27/001'),
+        makeSimpleB2bInv('INV/26-27/003'), // 1 missing pending (INV/26-27/002)
+        makeSimpleB2bInv('EXP-10'),
+        makeSimpleB2bInv('EXP-11'), // consecutive: 0 missing
+      ],
+      creditDebitNotes: [],
+      activeTemplate: tplOfficial21,
+    });
+    assert.equal(multiPrefixUnreviewed.summary.canExport, false);
+    assert.equal(
+      multiPrefixUnreviewed.docsRows.length,
+      3,
+      'Three distinct prefixes must yield 3 separate DOCS rows'
+    );
+    const revAsr = multiPrefixUnreviewed.summary.docsSeriesReview!.find(
+      (r) => r.srNoFrom === 'ASR-6615'
+    )!;
+    const revInv = multiPrefixUnreviewed.summary.docsSeriesReview!.find(
+      (r) => r.srNoFrom === 'INV/26-27/001'
+    )!;
+    const revExp = multiPrefixUnreviewed.summary.docsSeriesReview!.find(
+      (r) => r.srNoFrom === 'EXP-10'
+    )!;
+    assert.equal(revAsr.pendingReviewGapCount, 4);
+    assert.equal(revAsr.cancelled, 0);
+    assert.deepEqual(revInv.missingSerialsSample, ['INV/26-27/002']);
+    assert.equal(revInv.pendingReviewGapCount, 1);
+    assert.equal(revExp.pendingReviewGapCount, 0);
+    assert.equal(revExp.needsReview, false);
+
+    // Confirm ASR-6616..6619 as cancelled and mark INV/26-27/002 as unused_unissued -> unblocks export
+    const multiPrefixReviewed = previewAndValidateGstr1({
+      client: client1,
+      salesInvoices: [
+        makeSimpleB2bInv('ASR-6615'),
+        makeSimpleB2bInv('ASR-6620'),
+        makeSimpleB2bInv('INV/26-27/001'),
+        makeSimpleB2bInv('INV/26-27/003'),
+        makeSimpleB2bInv('EXP-10'),
+        makeSimpleB2bInv('EXP-11'),
+      ],
+      creditDebitNotes: [],
+      activeTemplate: tplOfficial21,
+      docsOverrides: [
+        {
+          seriesKey: revAsr.seriesKey,
+          rangeDecisions: [{ rangeKey: 'ASR-6616..ASR-6619', status: 'confirmed_cancelled' }],
+        },
+        {
+          seriesKey: revInv.seriesKey,
+          rangeDecisions: [{ rangeKey: 'INV/26-27/002..INV/26-27/002', status: 'unused_unissued' }],
+        },
+      ],
+    });
+    assert.equal(multiPrefixReviewed.summary.canExport, true);
+    assert.deepEqual(
+      multiPrefixReviewed.docsRows.find((r) => r.srNoFrom === 'ASR-6615'),
+      {
+        natureOfDocument: 'Invoices for outward supply',
+        srNoFrom: 'ASR-6615',
+        srNoTo: 'ASR-6620',
+        totalNumber: 6,
+        cancelled: 4,
+      }
+    );
+    assert.deepEqual(
+      multiPrefixReviewed.docsRows.find((r) => r.srNoFrom === 'INV/26-27/001'),
+      {
+        natureOfDocument: 'Invoices for outward supply',
+        srNoFrom: 'INV/26-27/001',
+        srNoTo: 'INV/26-27/003',
+        totalNumber: 2,
+        cancelled: 0,
+      }
+    );
+
+    // H3. Consecutive invoice numbers with no gaps -> Cancelled = 0, canExport = true, no blockers
+    const consecutivePrepared = previewAndValidateGstr1({
+      client: client1,
+      salesInvoices: ['ASR-101', 'ASR-102', 'ASR-103', 'ASR-104', 'ASR-105'].map((n) =>
+        makeSimpleB2bInv(n)
+      ),
+      creditDebitNotes: [],
+      activeTemplate: tplOfficial21,
+    });
+    assert.equal(consecutivePrepared.summary.canExport, true);
+    assert.deepEqual(consecutivePrepared.docsRows[0], {
+      natureOfDocument: 'Invoices for outward supply',
+      srNoFrom: 'ASR-101',
+      srNoTo: 'ASR-105',
+      totalNumber: 5,
+      cancelled: 0,
+    });
+    assert.equal(consecutivePrepared.summary.docsSeriesReview![0].needsReview, false);
+    assert.equal(consecutivePrepared.summary.docsSeriesReview![0].pendingReviewGapCount, 0);
+
+    // H4. Actual explicit cancellation records (internal gap, boundary cancellation, issued precedence)
+    const confirmedGapPrepared = previewAndValidateGstr1({
+      client: client1,
+      salesInvoices: ['ASR-6615', 'ASR-6617', 'ASR-6618'].map((n) => makeSimpleB2bInv(n)),
+      creditDebitNotes: [],
+      activeTemplate: tplOfficial21,
+      cancelledDocuments: [
+        {
+          natureOfDocument: 'Invoices for outward supply',
+          documentNumber: 'ASR-6616',
+          financialYear: '2026-27',
+        },
+        {
+          natureOfDocument: 'Invoices for outward supply',
+          documentNumber: 'ASR-6614',
+          financialYear: '2026-27',
+        },
+        {
+          natureOfDocument: 'Invoices for outward supply',
+          documentNumber: 'ASR-6615',
+          financialYear: '2026-27',
+        },
+      ],
+    });
+    assert.equal(confirmedGapPrepared.summary.canExport, true);
+    assert.deepEqual(confirmedGapPrepared.docsRows[0], {
+      natureOfDocument: 'Invoices for outward supply',
+      srNoFrom: 'ASR-6614',
+      srNoTo: 'ASR-6618',
+      totalNumber: 5,
+      cancelled: 2,
+    });
+    const confReview = confirmedGapPrepared.summary.docsSeriesReview![0];
+    assert.equal(confReview.netIssued, 3);
+    assert.equal(confReview.explicitCancelledRecordCount, 2);
+    assert.equal(confReview.confirmedCancelledCount, 2);
+    assert.deepEqual(confReview.confirmedCancelledNumbers, ['ASR-6614', 'ASR-6616']);
+    assert.equal(confReview.pendingReviewGapCount, 0);
+    assert.equal(confReview.needsReview, false);
+
+    // H5. Multiple gaps within a single series: mixed confirmed_cancelled + unused_unissued
+    const multiGapAnalysis = buildDocsSeriesAnalysis({
+      natureOfDocument: 'Invoices for outward supply',
+      issuedDocuments: [
+        { documentNumber: 'ASR-101', financialYear: '2026-27' },
+        { documentNumber: 'ASR-104', financialYear: '2026-27' },
+        { documentNumber: 'ASR-105', financialYear: '2026-27' },
+        { documentNumber: 'ASR-110', financialYear: '2026-27' },
+      ],
+      overrides: [
+        {
+          seriesKey: 'Invoices for outward supply::2026-27::ASR-',
+          rangeDecisions: [
+            { rangeKey: 'ASR-102..ASR-103', status: 'confirmed_cancelled' },
+            { rangeKey: 'ASR-106..ASR-109', status: 'unused_unissued' },
+          ],
+        },
+      ],
+    });
+    assert.equal(multiGapAnalysis.rows.length, 1);
+    assert.deepEqual(multiGapAnalysis.rows[0], {
+      natureOfDocument: 'Invoices for outward supply',
+      srNoFrom: 'ASR-101',
+      srNoTo: 'ASR-110',
+      totalNumber: 6,
+      cancelled: 2,
+    });
+    assert.equal(multiGapAnalysis.reviews[0].netIssued, 4);
+    assert.equal(multiGapAnalysis.reviews[0].unusedExcludedGapCount, 4);
+    assert.equal(multiGapAnalysis.reviews[0].pendingReviewGapCount, 0);
+    assert.equal(multiGapAnalysis.reviews[0].needsReview, false);
+
+    // H6. Duplicate invoice numbers MUST NOT inflate Net Issued or break Total = Cancelled + Net Issued
+    const dupDocsAnalysis = buildDocsSeriesAnalysis({
+      natureOfDocument: 'Invoices for outward supply',
+      issuedDocuments: [
+        { documentNumber: 'ASR-6615', financialYear: '2026-27' },
+        { documentNumber: 'ASR-6615', financialYear: '2026-27' },
+        { documentNumber: 'asr-6615', financialYear: '2026-27' },
+        { documentNumber: 'ASR-6618', financialYear: '2026-27' },
+      ],
+    });
+    assert.equal(dupDocsAnalysis.rows.length, 1);
+    assert.deepEqual(dupDocsAnalysis.rows[0], {
+      natureOfDocument: 'Invoices for outward supply',
+      srNoFrom: 'ASR-6615',
+      srNoTo: 'ASR-6618',
+      totalNumber: 2,
+      cancelled: 0,
+    });
+    assert.equal(dupDocsAnalysis.reviews[0].netIssued, 2);
+    assert.equal(dupDocsAnalysis.reviews[0].pendingReviewGapCount, 2);
+    assert.equal(
+      dupDocsAnalysis.rows[0].totalNumber,
+      dupDocsAnalysis.rows[0].cancelled + dupDocsAnalysis.reviews[0].netIssued
+    );
+
+    // H7. Different Financial Years MUST NEVER be combined into a cross-FY gap
+    const crossFyPrepared = previewAndValidateGstr1({
+      client: client1,
+      salesInvoices: [
+        makeSimpleB2bInv('ASR-0001', '2025-26', '03/2026', '2026-03-30'),
+        makeSimpleB2bInv('ASR-0002', '2025-26', '03/2026', '2026-03-31'),
+        makeSimpleB2bInv('ASR-0500', '2026-27', '04/2026', '2026-04-01'),
+        makeSimpleB2bInv('ASR-0501', '2026-27', '04/2026', '2026-04-02'),
+      ],
+      creditDebitNotes: [],
+      activeTemplate: tplOfficial21,
+    });
+    assert.equal(crossFyPrepared.summary.canExport, true);
+    assert.equal(crossFyPrepared.docsRows.length, 2);
+    assert.deepEqual(crossFyPrepared.docsRows[0], {
+      natureOfDocument: 'Invoices for outward supply',
+      srNoFrom: 'ASR-0001',
+      srNoTo: 'ASR-0002',
+      totalNumber: 2,
+      cancelled: 0,
+    });
+    assert.deepEqual(crossFyPrepared.docsRows[1], {
+      natureOfDocument: 'Invoices for outward supply',
+      srNoFrom: 'ASR-0500',
+      srNoTo: 'ASR-0501',
+      totalNumber: 2,
+      cancelled: 0,
+    });
+
+    // H8. Explicit cancellation records + partial confirmed cancellation range override preservation
+    const explicitPlusPartialInit = previewAndValidateGstr1({
+      client: client1,
+      salesInvoices: asr9Invoices,
+      creditDebitNotes: [],
+      activeTemplate: tplOfficial21,
+      cancelledDocuments: [
+        {
+          natureOfDocument: 'Invoices for outward supply',
+          documentNumber: 'ASR-6616',
+          financialYear: '2026-27',
+        },
+        {
+          natureOfDocument: 'Invoices for outward supply',
+          documentNumber: 'ASR-6617',
+          financialYear: '2026-27',
+        },
+      ],
+    });
+    // Before review: explicit 2 cancellations are ALREADY preserved in Cancelled, remaining 115 pending block export!
+    assert.equal(explicitPlusPartialInit.summary.canExport, false);
+    assert.equal(explicitPlusPartialInit.docsRows[0].cancelled, 2);
+    assert.equal(explicitPlusPartialInit.docsRows[0].totalNumber, 11);
+    assert.equal(explicitPlusPartialInit.summary.docsSeriesReview![0].pendingReviewGapCount, 115);
+
+    // Reviewer marks range 1 (ASR-6618..6619, count 2) confirmed_cancelled, range 2 (ASR-6621..6634, count 14) partial 6 cancelled + 8 unused, and remaining ranges unused_unissued
+    // Expected: explicit 2 + reviewer 8 = 10 cancelled, 9 net issued, 19 total, 107 unused excluded!
+    const expInitRanges = explicitPlusPartialInit.summary.docsSeriesReview![0].missingRanges;
+    const explicitPlusPartialReviewed = previewAndValidateGstr1({
+      client: client1,
+      salesInvoices: asr9Invoices,
+      creditDebitNotes: [],
+      activeTemplate: tplOfficial21,
+      cancelledDocuments: [
+        {
+          natureOfDocument: 'Invoices for outward supply',
+          documentNumber: 'ASR-6616',
+          financialYear: '2026-27',
+        },
+        {
+          natureOfDocument: 'Invoices for outward supply',
+          documentNumber: 'ASR-6617',
+          financialYear: '2026-27',
+        },
+      ],
+      docsOverrides: [
+        {
+          seriesKey: asr9Review.seriesKey,
+          rangeDecisions: expInitRanges.map((r, idx) =>
+            idx === 0
+              ? { rangeKey: r.rangeKey, status: 'confirmed_cancelled' }
+              : idx === 1
+                ? { rangeKey: r.rangeKey, status: 'confirmed_cancelled', confirmedCancelledCount: 6 }
+                : { rangeKey: r.rangeKey, status: 'unused_unissued' }
+          ),
+        },
+      ],
+    });
+    assert.equal(explicitPlusPartialReviewed.summary.canExport, true);
+    assert.deepEqual(explicitPlusPartialReviewed.docsRows[0], {
+      natureOfDocument: 'Invoices for outward supply',
+      srNoFrom: 'ASR-6615',
+      srNoTo: 'ASR-6740',
+      totalNumber: 19,
+      cancelled: 10,
+    });
+    const expRev = explicitPlusPartialReviewed.summary.docsSeriesReview![0];
+    assert.equal(expRev.explicitCancelledRecordCount, 2);
+    assert.equal(expRev.reviewerConfirmedCancelledGapCount, 8);
+    assert.equal(expRev.confirmedCancelledCount, 10);
+    assert.equal(expRev.unusedExcludedGapCount, 107);
+    assert.equal(expRev.pendingReviewGapCount, 0);
+
+    // Even when ALL remaining gaps are marked unused_unissued, explicit cancellation records (2) remain preserved!
+    const explicitOnlyUnused = previewAndValidateGstr1({
+      client: client1,
+      salesInvoices: asr9Invoices,
+      creditDebitNotes: [],
+      activeTemplate: tplOfficial21,
+      cancelledDocuments: [
+        {
+          natureOfDocument: 'Invoices for outward supply',
+          documentNumber: 'ASR-6616',
+          financialYear: '2026-27',
+        },
+        {
+          natureOfDocument: 'Invoices for outward supply',
+          documentNumber: 'ASR-6617',
+          financialYear: '2026-27',
+        },
+      ],
+      docsOverrides: [
+        {
+          seriesKey: asr9Review.seriesKey,
+          rangeDecisions: expInitRanges.map((r) => ({
+            rangeKey: r.rangeKey,
+            status: 'unused_unissued',
+          })),
+        },
+      ],
+    });
+    assert.equal(explicitOnlyUnused.summary.canExport, true);
+    assert.deepEqual(explicitOnlyUnused.docsRows[0], {
+      natureOfDocument: 'Invoices for outward supply',
+      srNoFrom: 'ASR-6615',
+      srNoTo: 'ASR-6740',
+      totalNumber: 11,
+      cancelled: 2,
+    });
+
+    // H9. End-to-End HTTP Preview vs Export Validation Parity on a gapped period (11/2026)
+    await storage.updateDb((state) => {
+      state.invoices.push(
+        makeSimpleB2bInv('GAP-101', '2026-27', '11/2026', '2026-11-05'),
+        makeSimpleB2bInv('GAP-105', '2026-27', '11/2026', '2026-11-12')
+      );
+    });
+
+    // 1. Unreviewed HTTP Preview -> canExport: false, cancelled: 0, totalNumber: 2, DOCS_GAP_REVIEW_REQUIRED
+    const httpUnrevPrevRes = await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({ financialYear: '2026-27', returnPeriod: '11/2026' }),
+    });
+    assert.equal(httpUnrevPrevRes.status, 200);
+    const httpUnrevPrevJson = (await httpUnrevPrevRes.json()) as {
+      summary: {
+        canExport: boolean;
+        blockingErrors: Array<{ code: string; message: string }>;
+        docsSeriesReview: Array<{
+          seriesKey: string;
+          totalNumber: number;
+          cancelled: number;
+          netIssued: number;
+          pendingReviewGapCount: number;
+          missingRanges: Array<{ rangeKey: string; status: string }>;
+        }>;
+      };
+    };
+    assert.equal(httpUnrevPrevJson.summary.canExport, false);
+    assert.ok(
+      httpUnrevPrevJson.summary.blockingErrors.some((e) => e.code === 'DOCS_GAP_REVIEW_REQUIRED')
+    );
+    const gapSeries = httpUnrevPrevJson.summary.docsSeriesReview[0];
+    assert.equal(gapSeries.cancelled, 0);
+    assert.equal(gapSeries.netIssued, 2);
+    assert.equal(gapSeries.totalNumber, 2);
+    assert.equal(gapSeries.pendingReviewGapCount, 3);
+    assert.equal(gapSeries.missingRanges[0].rangeKey, 'GAP-102..GAP-104');
+    assert.equal(gapSeries.missingRanges[0].status, 'pending_review');
+
+    // 2. Unreviewed HTTP Export -> MUST be rejected with HTTP 400 identically to preview!
+    const httpUnrevExpRes = await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({ financialYear: '2026-27', returnPeriod: '11/2026' }),
+    });
+    assert.equal(httpUnrevExpRes.status, 400, 'HTTP export must reject unreviewed missing gaps');
+    const httpUnrevExpJson = (await httpUnrevExpRes.json()) as { error: string };
+    assert.match(httpUnrevExpJson.error, /pending review/i);
+
+    // 3. HTTP Preview + Export with `unrecorded_missing` -> BOTH block!
+    const unrecOverrides = [
+      {
+        seriesKey: gapSeries.seriesKey,
+        rangeDecisions: [{ rangeKey: 'GAP-102..GAP-104', status: 'unrecorded_missing' }],
+      },
+    ];
+    const httpUnrecPrev = await (
+      await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+        body: JSON.stringify({
+          financialYear: '2026-27',
+          returnPeriod: '11/2026',
+          docsOverrides: unrecOverrides,
+        }),
+      })
+    ).json();
+    assert.equal(httpUnrecPrev.summary.canExport, false);
+    const httpUnrecExpRes = await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({
+        financialYear: '2026-27',
+        returnPeriod: '11/2026',
+        docsOverrides: unrecOverrides,
+      }),
+    });
+    assert.equal(httpUnrecExpRes.status, 400);
+
+    // 4. HTTP Preview + Export with `confirmed_cancelled` -> BOTH pass & write Total=5, Cancelled=3!
+    const confOverrides = [
+      {
+        seriesKey: gapSeries.seriesKey,
+        rangeDecisions: [{ rangeKey: 'GAP-102..GAP-104', status: 'confirmed_cancelled' }],
+      },
+    ];
+    const httpConfPrev = await (
+      await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+        body: JSON.stringify({
+          financialYear: '2026-27',
+          returnPeriod: '11/2026',
+          docsOverrides: confOverrides,
+        }),
+      })
+    ).json();
+    assert.equal(httpConfPrev.summary.canExport, true);
+    assert.equal(httpConfPrev.summary.docsSeriesReview[0].totalNumber, 5);
+    assert.equal(httpConfPrev.summary.docsSeriesReview[0].cancelled, 3);
+
+    const httpConfExpRes = await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({
+        financialYear: '2026-27',
+        returnPeriod: '11/2026',
+        docsOverrides: confOverrides,
+      }),
+    });
+    assert.equal(httpConfExpRes.status, 201);
+    const { exportRecord: confExportRec } = (await httpConfExpRes.json()) as {
+      exportRecord: Gstr1ExportRecord;
+    };
+    assert.equal(confExportRec.summary.docsSeriesReview![0].cancelled, 3);
+    assert.equal(confExportRec.summary.docsSeriesReview![0].totalNumber, 5);
+    assert.equal(
+      confExportRec.summary.docsSeriesReview![0].missingRanges[0].status,
+      'confirmed_cancelled',
+      'Saved export record must preserve reviewer range decisions'
+    );
+
+    const confDlRes = await fetch(
+      `${baseUrl}/api/clients/${client1.id}/gstr1/exports/${confExportRec.id}/download`,
+      { headers: { Authorization: `Bearer ${staff.token}` } }
+    );
+    const wbConfGap = new ExcelJS.Workbook();
+    await wbConfGap.xlsx.load(Buffer.from(await confDlRes.arrayBuffer()) as unknown as ArrayBuffer);
+    const wsConfGapDocs = wbConfGap.getWorksheet('docs')!;
+    assert.equal(wsConfGapDocs.getRow(5).getCell(4).value, 5);
+    assert.equal(wsConfGapDocs.getRow(5).getCell(5).value, 3);
+
+    // 5. HTTP Export with `unused_unissued` -> writes Total=2, Cancelled=0 (unused NOT reported as cancelled!)
+    const unusedOverrides = [
+      {
+        seriesKey: gapSeries.seriesKey,
+        rangeDecisions: [{ rangeKey: 'GAP-102..GAP-104', status: 'unused_unissued' }],
+      },
+    ];
+    const httpUnusedExpRes = await fetch(`${baseUrl}/api/clients/${client1.id}/gstr1/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staff.token}` },
+      body: JSON.stringify({
+        financialYear: '2026-27',
+        returnPeriod: '11/2026',
+        docsOverrides: unusedOverrides,
+      }),
+    });
+    assert.equal(httpUnusedExpRes.status, 201);
+    const { exportRecord: unusedExportRec } = (await httpUnusedExpRes.json()) as {
+      exportRecord: Gstr1ExportRecord;
+    };
+    const unusedDlRes = await fetch(
+      `${baseUrl}/api/clients/${client1.id}/gstr1/exports/${unusedExportRec.id}/download`,
+      { headers: { Authorization: `Bearer ${staff.token}` } }
+    );
+    const wbUnusedGap = new ExcelJS.Workbook();
+    await wbUnusedGap.xlsx.load(
+      Buffer.from(await unusedDlRes.arrayBuffer()) as unknown as ArrayBuffer
+    );
+    const wsUnusedGapDocs = wbUnusedGap.getWorksheet('docs')!;
+    assert.equal(wsUnusedGapDocs.getRow(5).getCell(4).value, 2);
+    assert.equal(wsUnusedGapDocs.getRow(5).getCell(5).value, 0);
+
     console.log(
-      '11. GSTR-1 Preparation module tests (classification, rate/HSN aggregation & default UQC/qty rules, Credit/Debit Notes, surgical OOXML 21-sheet preservation, Phase 1 dynamic discovery, Phase 2 compatibility/mapping/draft-lifecycle, Phase 3 dynamic converter/split-HSN/renamed-sheets/policy-guards/rollback/immutability, x14:dataValidations, isolation & live progress) PASSED!'
+      '11. GSTR-1 Preparation module tests (classification, rate/HSN aggregation & default UQC/qty rules, Table 13 DOCS strict gap-review safety & preview/export parity, Credit/Debit Notes, surgical OOXML 21-sheet preservation, Phase 1 dynamic discovery, Phase 2 compatibility/mapping/draft-lifecycle, Phase 3 dynamic converter/split-HSN/renamed-sheets/policy-guards/rollback/immutability, x14:dataValidations, isolation & live progress) PASSED!'
     );
   } finally {
     if (httpServer) {

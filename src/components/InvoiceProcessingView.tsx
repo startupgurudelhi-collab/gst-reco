@@ -23,6 +23,8 @@ import {
 import {
   MAX_PDF_UPLOAD_BYTES,
   MAX_PDF_UPLOAD_MB,
+  type BulkInvoiceDeleteMode,
+  type BulkInvoiceDeleteResult,
   type BusyExportRecord,
   type ClientRecord,
   type CreditDebitNoteRecord,
@@ -32,7 +34,9 @@ import {
   type ExtractionJobStatus,
   type Gstr1ExportRecord,
   type ReviewStatus,
+  type UserRole,
 } from '../shared/types.ts';
+import { BulkInvoiceDeleteModal } from './BulkInvoiceDeleteModal.tsx';
 import { Gstr1ExportModal } from './Gstr1ExportModal.tsx';
 import { InvoiceEditorModal } from './InvoiceEditorModal.tsx';
 import { NoteEditorModal } from './NoteEditorModal.tsx';
@@ -67,6 +71,7 @@ async function validateClientPdfFile(file: File): Promise<string | null> {
 
 interface InvoiceProcessingViewProps {
   token: string;
+  userRole?: UserRole;
   clients: ClientRecord[];
   activeClientId: string | null;
   onSelectClient: (clientId: string) => void;
@@ -94,6 +99,7 @@ function categoryDisplayLabel(cat: DocumentCategory): string {
 
 export function InvoiceProcessingView({
   token,
+  userRole = 'staff',
   clients,
   activeClientId,
   onSelectClient,
@@ -134,8 +140,24 @@ export function InvoiceProcessingView({
   const [showGstr1Modal, setShowGstr1Modal] = useState(false);
   const [includeNeedsReviewOnExport, setIncludeNeedsReviewOnExport] = useState(false);
 
+  // Bulk & single invoice deletion state
+  const [selectedInvoiceIds, setSelectedInvoiceIds] = useState<string[]>([]);
+  const [bulkDeleteModal, setBulkDeleteModal] = useState<{
+    initialMode: BulkInvoiceDeleteMode;
+    initialBatchId?: string;
+    selectedInvoiceIds?: string[];
+  } | null>(null);
+  const [pendingSingleDeleteInvoice, setPendingSingleDeleteInvoice] =
+    useState<ExtractedInvoice | null>(null);
+  const [deletingSingleInvoice, setDeletingSingleInvoice] = useState(false);
+
   const isNoteTab = category === 'credit_note' || category === 'debit_note';
   const expectedNoteType = category === 'debit_note' ? 'Debit Note' : 'Credit Note';
+
+  // Clear invoice selection whenever client, category, or active filters change
+  useEffect(() => {
+    setSelectedInvoiceIds([]);
+  }, [activeClientId, category, selectedBatchId, statusFilter, searchTerm]);
 
   useEffect(() => {
     if (activeClient) {
@@ -584,17 +606,50 @@ export function InvoiceProcessingView({
     }
   }
 
-  async function handleDeleteInvoice(inv: ExtractedInvoice) {
+  function handleDeleteInvoice(inv: ExtractedInvoice) {
     if (!activeClientId) return;
-    if (!window.confirm(`Remove invoice ${inv.invoiceNumber || inv.id}?`)) return;
+    setPendingSingleDeleteInvoice(inv);
+  }
+
+  async function handleConfirmSingleDeleteInvoice() {
+    if (!activeClientId || !pendingSingleDeleteInvoice || deletingSingleInvoice) return;
+    const inv = pendingSingleDeleteInvoice;
+    setDeletingSingleInvoice(true);
+    setError('');
+    setNotice('');
     try {
       await apiFetch(`/api/clients/${activeClientId}/invoices/${inv.id}`, token, {
         method: 'DELETE',
       });
+      setSelectedInvoiceIds((prev) => prev.filter((id) => id !== inv.id));
+      setPendingSingleDeleteInvoice(null);
+      setNotice(
+        `Deleted invoice ${inv.invoiceNumber || inv.id}. Source PDF and batch metadata preserved.`
+      );
       await loadWorkspaceData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete invoice.');
+    } finally {
+      setDeletingSingleInvoice(false);
     }
+  }
+
+  async function handleBulkDeleteCompleted(result: BulkInvoiceDeleteResult) {
+    setBulkDeleteModal(null);
+    setSelectedInvoiceIds([]);
+    setError('');
+
+    const parts: string[] = [
+      `Deleted ${result.deletedCount} invoice${result.deletedCount === 1 ? '' : 's'} across ${result.affectedBatchIds.length} batch${result.affectedBatchIds.length === 1 ? '' : 'es'}.`,
+      'Original PDFs, batch metadata, and historical exports/reconciliations were preserved.',
+    ];
+    if (result.failedCount > 0) {
+      parts.push(
+        `${result.failedCount} item${result.failedCount === 1 ? '' : 's'} could not be deleted (skipped safely).`
+      );
+    }
+    setNotice(parts.join(' '));
+    await loadWorkspaceData();
   }
 
   async function handleDeleteNote(note: CreditDebitNoteRecord) {
@@ -743,6 +798,29 @@ export function InvoiceProcessingView({
   const onHoldCount = batchScopedItems.filter((i) => i.reviewStatus === 'On Hold').length;
   const needsReviewCount = batchScopedItems.filter((i) => i.reviewStatus === 'Needs Review').length;
   const verifiedCount = batchScopedItems.filter((i) => i.reviewStatus === 'Verified').length;
+
+  // Bulk selection strictly scoped to currently visible filteredInvoices
+  const filteredInvoiceIdSet = new Set(filteredInvoices.map((i) => i.id));
+  const selectedFilteredIds = selectedInvoiceIds.filter((id) => filteredInvoiceIdSet.has(id));
+  const selectedFilteredSet = new Set(selectedFilteredIds);
+  const allFilteredSelected =
+    filteredInvoices.length > 0 && selectedFilteredIds.length === filteredInvoices.length;
+  const someFilteredSelected =
+    selectedFilteredIds.length > 0 && selectedFilteredIds.length < filteredInvoices.length;
+
+  function toggleSelectAllFiltered() {
+    if (allFilteredSelected) {
+      setSelectedInvoiceIds([]);
+    } else {
+      setSelectedInvoiceIds(filteredInvoices.map((inv) => inv.id));
+    }
+  }
+
+  function toggleSelectInvoice(invoiceId: string) {
+    setSelectedInvoiceIds((prev) =>
+      prev.includes(invoiceId) ? prev.filter((id) => id !== invoiceId) : [...prev, invoiceId]
+    );
+  }
 
   const isExtractingNow = uploading || Boolean(retryingBatchId);
   const uploadPct =
@@ -1165,6 +1243,36 @@ export function InvoiceProcessingView({
                     >
                       {selectedBatchId === b.id ? 'Show All' : 'Filter Batch'}
                     </button>
+                    {!isNoteTab && b.invoiceCount > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setBulkDeleteModal({
+                              initialMode: 'batch_verified',
+                              initialBatchId: b.id,
+                            })
+                          }
+                          className="text-slate-600 hover:text-red-700 font-medium hover:underline cursor-pointer"
+                          title="Delete Verified/processed invoices in this batch (preserves PDF and batch metadata)"
+                        >
+                          Clear Verified
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setBulkDeleteModal({
+                              initialMode: 'batch_all',
+                              initialBatchId: b.id,
+                            })
+                          }
+                          className="text-red-600 hover:text-red-800 font-medium hover:underline cursor-pointer"
+                          title="Delete all invoices in this batch (preserves PDF and batch metadata)"
+                        >
+                          Clear Batch
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
                       onClick={() => handleViewBatchPdf(b)}
@@ -1239,6 +1347,22 @@ export function InvoiceProcessingView({
             )}
             {!isNoteTab && (
               <>
+                {(invoices.length > 0 || batches.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setBulkDeleteModal({
+                        initialMode:
+                          selectedBatchId !== 'all' ? 'batch_verified' : 'batches_verified',
+                        initialBatchId: selectedBatchId !== 'all' ? selectedBatchId : undefined,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 rounded border border-red-200 bg-white hover:bg-red-50 px-3 py-1.5 text-xs font-medium text-red-700 cursor-pointer whitespace-nowrap"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete Processed Data
+                  </button>
+                )}
                 <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
                   <input
                     type="checkbox"
@@ -1308,6 +1432,48 @@ export function InvoiceProcessingView({
             </span>
           )}
         </div>
+
+        {/* Contextual Bulk Selection Bar — shown only when 1+ invoice rows are selected */}
+        {!isNoteTab && selectedFilteredIds.length > 0 && (
+          <div className="px-4 py-2.5 bg-[#0F2544] text-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-3 tabular-nums">
+              <span className="font-semibold">
+                {selectedFilteredIds.length} of {filteredInvoices.length} invoice
+                {filteredInvoices.length === 1 ? '' : 's'} selected
+              </span>
+              {!allFilteredSelected && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedInvoiceIds(filteredInvoices.map((i) => i.id))}
+                  className="text-orange-300 hover:text-orange-200 font-medium underline cursor-pointer"
+                >
+                  Select All Filtered ({filteredInvoices.length})
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSelectedInvoiceIds([])}
+                className="text-slate-300 hover:text-white underline cursor-pointer"
+              >
+                Deselect All
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() =>
+                setBulkDeleteModal({
+                  initialMode: 'selected_ids',
+                  selectedInvoiceIds: selectedFilteredIds,
+                })
+              }
+              className="inline-flex items-center gap-1.5 rounded bg-red-600 hover:bg-red-700 text-white px-3 py-1.5 text-xs font-semibold cursor-pointer whitespace-nowrap"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Delete Selected ({selectedFilteredIds.length})
+            </button>
+          </div>
+        )}
 
         {loading ? (
           <div className="p-8 text-center text-sm text-slate-500">Loading records...</div>
@@ -1402,6 +1568,27 @@ export function InvoiceProcessingView({
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 font-semibold">
+                  <th className="py-2.5 pl-3 pr-2 w-8">
+                    <input
+                      ref={(el) => {
+                        if (el) el.indeterminate = someFilteredSelected;
+                      }}
+                      type="checkbox"
+                      checked={allFilteredSelected}
+                      onChange={toggleSelectAllFiltered}
+                      aria-label={
+                        allFilteredSelected
+                          ? 'Deselect all filtered invoices'
+                          : 'Select all filtered invoices'
+                      }
+                      title={
+                        allFilteredSelected
+                          ? 'Deselect all filtered invoices'
+                          : `Select all ${filteredInvoices.length} filtered invoice(s)`
+                      }
+                      className="rounded border-slate-300 text-[#EA580C] focus:ring-[#EA580C] cursor-pointer"
+                    />
+                  </th>
                   <th className="py-2.5 px-3">Pg</th>
                   <th className="py-2.5 px-3">Invoice No</th>
                   <th className="py-2.5 px-3">Date</th>
@@ -1425,8 +1612,21 @@ export function InvoiceProcessingView({
                   const cgstSgst = (
                     Number(inv.computedCgstTotal || 0) + Number(inv.computedSgstTotal || 0)
                   ).toFixed(2);
+                  const isSelected = selectedFilteredSet.has(inv.id);
                   return (
-                    <tr key={inv.id} className="hover:bg-slate-50">
+                    <tr
+                      key={inv.id}
+                      className={isSelected ? 'bg-orange-50/50 hover:bg-orange-50/80' : 'hover:bg-slate-50'}
+                    >
+                      <td className="py-2.5 pl-3 pr-2 w-8">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectInvoice(inv.id)}
+                          aria-label={`Select invoice ${inv.invoiceNumber || inv.id}`}
+                          className="rounded border-slate-300 text-[#EA580C] focus:ring-[#EA580C] cursor-pointer"
+                        />
+                      </td>
                       <td className="py-2.5 px-3 font-mono text-slate-500 tabular-nums">
                         {inv.pageStart}
                         {inv.pageEnd !== inv.pageStart ? `-${inv.pageEnd}` : ''}
@@ -1629,6 +1829,71 @@ export function InvoiceProcessingView({
             await loadWorkspaceData();
           }}
         />
+      )}
+
+      {bulkDeleteModal && activeClient && !isNoteTab && (
+        <BulkInvoiceDeleteModal
+          token={token}
+          client={activeClient}
+          userRole={userRole}
+          activeCategory={category === 'purchase' ? 'purchase' : 'sales'}
+          batches={batches}
+          initialMode={bulkDeleteModal.initialMode}
+          selectedInvoiceIds={bulkDeleteModal.selectedInvoiceIds}
+          initialBatchId={bulkDeleteModal.initialBatchId}
+          onClose={() => setBulkDeleteModal(null)}
+          onDeleted={handleBulkDeleteCompleted}
+        />
+      )}
+
+      {pendingSingleDeleteInvoice && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="single-delete-invoice-title"
+        >
+          <div className="bg-white rounded-md border border-slate-200 shadow-xl w-full max-w-md overflow-hidden">
+            <div className="bg-[#0F2544] text-white px-5 py-3.5 flex items-center gap-2.5">
+              <Trash2 className="h-4 w-4 text-orange-400 shrink-0" />
+              <h3 id="single-delete-invoice-title" className="font-display text-sm font-semibold">
+                Delete Invoice Record
+              </h3>
+            </div>
+            <div className="p-5 space-y-3 text-xs text-slate-700">
+              <p>
+                Remove invoice{' '}
+                <strong className="font-mono text-[#0F2544]">
+                  {pendingSingleDeleteInvoice.invoiceNumber || pendingSingleDeleteInvoice.id}
+                </strong>{' '}
+                (status: <strong>{pendingSingleDeleteInvoice.reviewStatus}</strong>)?
+              </p>
+              <p className="text-slate-500 leading-relaxed">
+                The original uploaded PDF, batch metadata, and historical BUSY / GSTR-1 / IMS
+                records will remain intact.
+              </p>
+            </div>
+            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={deletingSingleInvoice}
+                onClick={() => setPendingSingleDeleteInvoice(null)}
+                className="rounded border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 px-3.5 py-1.5 text-xs font-medium text-slate-700 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingSingleInvoice}
+                onClick={handleConfirmSingleDeleteInvoice}
+                className="inline-flex items-center gap-1.5 rounded bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white px-3.5 py-1.5 text-xs font-semibold cursor-pointer"
+              >
+                {deletingSingleInvoice && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {deletingSingleInvoice ? 'Deleting...' : 'Delete Invoice'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

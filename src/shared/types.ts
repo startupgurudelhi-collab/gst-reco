@@ -610,6 +610,71 @@ export interface Gstr1MappedSheetSummaryItem {
   rowCount: number;
 }
 
+export type Gstr1DocsNatureOfDocument =
+  | 'Invoices for outward supply'
+  | 'Credit Note'
+  | 'Debit Note';
+
+export type Gstr1DocsGapStatus =
+  | 'pending_review'
+  | 'confirmed_cancelled'
+  | 'unused_unissued'
+  | 'unrecorded_missing';
+
+export interface Gstr1DocsMissingRange {
+  rangeKey: string;
+  from: string;
+  to: string;
+  count: number;
+  status: Gstr1DocsGapStatus;
+  confirmedCancelledCount: number;
+  unusedExcludedCount: number;
+}
+
+export interface Gstr1CancelledDocumentInput {
+  natureOfDocument: Gstr1DocsNatureOfDocument;
+  documentNumber: string;
+  financialYear?: string;
+}
+
+export interface Gstr1DocsRangeDecision {
+  rangeKey: string;
+  status: Gstr1DocsGapStatus;
+  /** Optional partial confirmed cancellation count (0..range.count) when status is 'confirmed_cancelled'; remainder is treated as unused/unissued. */
+  confirmedCancelledCount?: number;
+}
+
+export interface Gstr1DocsSeriesOverride {
+  seriesKey: string;
+  rangeDecisions: Gstr1DocsRangeDecision[];
+}
+
+export interface Gstr1DocsSeriesReview {
+  seriesKey: string;
+  natureOfDocument: string;
+  financialYear: string;
+  prefix: string;
+  srNoFrom: string;
+  srNoTo: string;
+  totalNumber: number;
+  netIssued: number;
+  cancelled: number;
+  detectedSpanTotal: number;
+  confirmedCancelledCount: number;
+  explicitCancelledRecordCount: number;
+  reviewerConfirmedCancelledGapCount: number;
+  confirmedCancelledNumbers: string[];
+  unverifiedGapCount: number;
+  pendingReviewGapCount: number;
+  unrecordedMissingGapCount: number;
+  unusedExcludedGapCount: number;
+  missingRanges: Gstr1DocsMissingRange[];
+  missingSerialsSample: string[];
+  hasMoreMissingSerials: boolean;
+  needsReview: boolean;
+  isOverridden: boolean;
+}
+
 export interface Gstr1ConversionSummary {
   totalSourceInvoices: number;
   totalSourceNotes: number;
@@ -631,6 +696,7 @@ export interface Gstr1ConversionSummary {
   mappedSheetRowCounts?: Gstr1MappedSheetSummaryItem[];
   preservedSheetCount?: number;
   clearedOnlySheetNames?: string[];
+  docsSeriesReview?: Gstr1DocsSeriesReview[];
   totalTaxableValue: string;
   totalInvoiceValue: string;
   totalIgst: string;
@@ -677,3 +743,90 @@ export interface ExtractionJobStatus {
   error?: string;
   updatedAt: string;
 }
+
+export type BulkInvoiceDeleteMode =
+  | 'selected_ids'
+  | 'batch_verified'
+  | 'batches_verified'
+  | 'batch_all'
+  | 'client_all';
+
+export type BulkDeleteCategoryScope = 'sales' | 'purchase' | 'all';
+
+export interface BulkDeleteDependencyWarning {
+  type: 'busy_export' | 'gstr1_export' | 'ims_reconciliation';
+  count: number;
+  references: string[];
+  message: string;
+}
+
+export interface BulkDeleteAffectedBatchSummary {
+  id: string;
+  originalFilename: string;
+  category: DocumentCategory;
+  financialYear: string;
+  returnPeriod: string;
+  affectedCount: number;
+  remainingCount: number;
+}
+
+export interface BulkDeleteFailureItem {
+  invoiceId?: string;
+  batchId?: string;
+  reason: string;
+}
+
+export interface BulkInvoiceDeleteRequest {
+  mode: BulkInvoiceDeleteMode;
+  category?: BulkDeleteCategoryScope;
+  invoiceIds?: string[];
+  batchId?: string;
+  batchIds?: string[];
+  confirmationText?: string;
+  confirmClientId?: string;
+  requestId?: string;
+}
+
+export interface BulkInvoiceDeletePreviewResponse {
+  mode: BulkInvoiceDeleteMode;
+  clientId: string;
+  clientName: string;
+  affectedInvoiceCount: number;
+  affectedBatchCount: number;
+  affectedBatchIds: string[];
+  affectedBatches: BulkDeleteAffectedBatchSummary[];
+  statusBreakdown: Record<ReviewStatus, number>;
+  dependencyWarnings: BulkDeleteDependencyWarning[];
+  failures: BulkDeleteFailureItem[];
+  requiresHighLevelConfirmation: boolean;
+  requiredConfirmationText?: string;
+  preservedResources: {
+    originalPdfsPreserved: true;
+    batchMetadataPreserved: true;
+    busyExportsPreserved: number;
+    gstr1ExportsPreserved: number;
+    imsReconciliationsPreserved: number;
+  };
+}
+
+export interface BulkInvoiceDeleteResult {
+  mode: BulkInvoiceDeleteMode;
+  clientId: string;
+  deletedCount: number;
+  failedCount: number;
+  deletedInvoiceIds: string[];
+  affectedBatchIds: string[];
+  updatedBatches: Array<{ id: string; invoiceCount: number }>;
+  failures: BulkDeleteFailureItem[];
+  dependencyWarnings: BulkDeleteDependencyWarning[];
+  statusBreakdown: Record<ReviewStatus, number>;
+  preservedResources: {
+    originalPdfsPreserved: true;
+    batchMetadataPreserved: true;
+    busyExportsPreserved: number;
+    gstr1ExportsPreserved: number;
+    imsReconciliationsPreserved: number;
+  };
+  idempotentReplay?: boolean;
+}
+

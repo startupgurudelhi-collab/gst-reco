@@ -24,9 +24,16 @@ import type {
   ClientRecord,
   CreditDebitNoteRecord,
   ExtractedInvoice,
+  Gstr1CancelledDocumentInput,
   Gstr1ClassificationRules,
   Gstr1ConversionSummary,
   Gstr1DatasetKey,
+  Gstr1DocsGapStatus,
+  Gstr1DocsMissingRange,
+  Gstr1DocsNatureOfDocument,
+  Gstr1DocsRangeDecision,
+  Gstr1DocsSeriesOverride,
+  Gstr1DocsSeriesReview,
   Gstr1HsnMode,
   Gstr1MappedSheetSummaryItem,
   Gstr1SheetMappingEntry,
@@ -225,54 +232,445 @@ export interface Gstr1PreparedData {
   resolvedMappingConfig?: Gstr1TemplateMappingConfig;
 }
 
-function buildDocsSeriesRows(
-  natureOfDocument: string,
-  docNumbers: string[]
-): DocsRow[] {
-  const cleaned = Array.from(new Set(docNumbers.map((s) => s.trim()).filter(Boolean)));
-  if (cleaned.length === 0) return [];
+export interface DocsDocumentEntry {
+  documentNumber: string;
+  financialYear?: string;
+}
 
-  // Group by alphanumeric prefix before trailing digits so separate invoice series stay accurate
-  const seriesMap = new Map<string, Array<{ raw: string; num: number }>>();
-  const unparsed: string[] = [];
+export interface DocsSeriesAnalysisResult {
+  rows: DocsRow[];
+  reviews: Gstr1DocsSeriesReview[];
+}
 
-  for (const numStr of cleaned) {
-    const m = numStr.match(/^(.*?)(\d+)$/);
-    if (m) {
-      const prefix = m[1];
-      const seq = Number(m[2]);
-      const list = seriesMap.get(prefix) || [];
-      list.push({ raw: numStr, num: seq });
-      seriesMap.set(prefix, list);
+const MAX_MISSING_SERIALS_SAMPLE = 200;
+
+interface ParsedSeriesDoc {
+  raw: string;
+  prefix: string;
+  prefixKey: string;
+  digitsStr: string;
+  seq: number;
+}
+
+function parseTrailingNumericDoc(raw: string): ParsedSeriesDoc | null {
+  const m = raw.match(/^(.*?)(\d+)$/);
+  if (!m) return null;
+  const prefix = m[1];
+  const digitsStr = m[2];
+  // Guard against precision loss on abnormally long numeric strings (> 15 digits)
+  if (digitsStr.length > 15) return null;
+  const seq = Number(digitsStr);
+  if (!Number.isSafeInteger(seq)) return null;
+  return {
+    raw,
+    prefix,
+    prefixKey: prefix.toUpperCase(),
+    digitsStr,
+    seq,
+  };
+}
+
+function formatSeriesSerial(prefix: string, seq: number, padWidth: number): string {
+  const numStr = padWidth > 0 ? String(seq).padStart(padWidth, '0') : String(seq);
+  return `${prefix}${numStr}`;
+}
+
+function formatMissingRangesSummary(ranges: Gstr1DocsMissingRange[]): string {
+  if (ranges.length === 0) return '';
+  const preview = ranges.slice(0, 4).map((r) => (r.from === r.to ? r.from : `${r.from}–${r.to} (${r.count})`));
+  const suffix = ranges.length > 4 ? ` + ${ranges.length - 4} more range(s)` : '';
+  return `${preview.join(', ')}${suffix}`;
+}
+
+const VALID_DOCS_GAP_STATUSES = new Set<Gstr1DocsGapStatus>([
+  'pending_review',
+  'confirmed_cancelled',
+  'unused_unissued',
+  'unrecorded_missing',
+]);
+
+/**
+ * Analyzes Table 13 (DOCS) document series with automatic numeric gap detection and strict
+ * cancellation safety.
+ *
+ * Critical Compliance Safeguards:
+ * - Missing invoice serial numbers NEVER automatically become confirmed cancellations.
+ * - Every unverified missing range starts as `pending_review` and blocks export until reviewed.
+ * - Only explicit cancellation records and missing ranges explicitly assigned `confirmed_cancelled`
+ *   by a reviewer contribute to `cancelled`.
+ * - Missing ranges marked `unused_unissued` (and unreviewed/unrecorded gaps) contribute 0 to `cancelled`.
+ * - `totalNumber === cancelled + netIssued` ALWAYS holds.
+ * - Strictly isolates series by (natureOfDocument, financialYear, normalizedPrefix); never merges
+ *   different prefixes, document natures, or different financial years.
+ * - Preserves actual document numbers verbatim and deduplicates by numeric serial.
+ */
+export function buildDocsSeriesAnalysis(params: {
+  natureOfDocument: string;
+  issuedDocuments: Array<string | DocsDocumentEntry>;
+  confirmedCancelledDocuments?: Array<string | DocsDocumentEntry>;
+  overrides?: Gstr1DocsSeriesOverride[];
+}): DocsSeriesAnalysisResult {
+  const { natureOfDocument, issuedDocuments, confirmedCancelledDocuments = [], overrides = [] } = params;
+
+  const normalizeEntry = (entry: string | DocsDocumentEntry): { raw: string; fy: string; explicitFy: boolean } | null => {
+    const raw = (typeof entry === 'string' ? entry : entry.documentNumber || '').trim();
+    if (!raw) return null;
+    const rawFy = typeof entry === 'string' ? '' : (entry.financialYear || '').trim();
+    return {
+      raw,
+      fy: rawFy || 'UNSPECIFIED',
+      explicitFy: rawFy.length > 0,
+    };
+  };
+
+  // Map seriesKey -> (rangeKey -> sanitized reviewer decision)
+  const decisionsBySeries = new Map<string, Map<string, Gstr1DocsRangeDecision>>();
+  for (const ov of overrides) {
+    if (!ov || typeof ov.seriesKey !== 'string' || !Array.isArray(ov.rangeDecisions)) continue;
+    let rangeMap = decisionsBySeries.get(ov.seriesKey);
+    if (!rangeMap) {
+      rangeMap = new Map<string, Gstr1DocsRangeDecision>();
+      decisionsBySeries.set(ov.seriesKey, rangeMap);
+    }
+    for (const dec of ov.rangeDecisions) {
+      if (!dec || typeof dec.rangeKey !== 'string') continue;
+      const rangeKey = dec.rangeKey.trim();
+      if (!rangeKey || !VALID_DOCS_GAP_STATUSES.has(dec.status)) continue;
+      const sanitizedCount =
+        typeof dec.confirmedCancelledCount === 'number' &&
+        Number.isFinite(dec.confirmedCancelledCount) &&
+        dec.confirmedCancelledCount >= 0
+          ? Math.trunc(dec.confirmedCancelledCount)
+          : undefined;
+      rangeMap.set(rangeKey, {
+        rangeKey,
+        status: dec.status,
+        ...(sanitizedCount !== undefined ? { confirmedCancelledCount: sanitizedCount } : {}),
+      });
+    }
+  }
+
+  interface NumericSeriesBucket {
+    fy: string;
+    prefixKey: string;
+    displayPrefix: string;
+    issuedBySeq: Map<number, ParsedSeriesDoc>;
+    cancelledBySeq: Map<number, ParsedSeriesDoc>;
+  }
+
+  interface UnparsedBucket {
+    fy: string;
+    issuedByKey: Map<string, string>;
+    cancelledByKey: Map<string, string>;
+  }
+
+  const numericBuckets = new Map<string, NumericSeriesBucket>();
+  const unparsedBuckets = new Map<string, UnparsedBucket>();
+  // Track which FYs exist per prefixKey so an explicit cancellation with omitted FY attaches cleanly
+  // ONLY when there is a single unambiguous FY for that prefix.
+  const fysByPrefixKey = new Map<string, Set<string>>();
+
+  const ensureNumericBucket = (fy: string, parsed: ParsedSeriesDoc): NumericSeriesBucket => {
+    const bucketKey = `${fy}::${parsed.prefixKey}`;
+    let bucket = numericBuckets.get(bucketKey);
+    if (!bucket) {
+      bucket = {
+        fy,
+        prefixKey: parsed.prefixKey,
+        displayPrefix: parsed.prefix,
+        issuedBySeq: new Map(),
+        cancelledBySeq: new Map(),
+      };
+      numericBuckets.set(bucketKey, bucket);
+    }
+    return bucket;
+  };
+
+  const ensureUnparsedBucket = (fy: string): UnparsedBucket => {
+    let bucket = unparsedBuckets.get(fy);
+    if (!bucket) {
+      bucket = {
+        fy,
+        issuedByKey: new Map(),
+        cancelledByKey: new Map(),
+      };
+      unparsedBuckets.set(fy, bucket);
+    }
+    return bucket;
+  };
+
+  // 1. Ingest issued documents (deduplicated per (fy, prefixKey, seq))
+  for (const rawEntry of issuedDocuments) {
+    const entry = normalizeEntry(rawEntry);
+    if (!entry) continue;
+    const parsed = parseTrailingNumericDoc(entry.raw);
+    if (parsed) {
+      const bucket = ensureNumericBucket(entry.fy, parsed);
+      if (!bucket.issuedBySeq.has(parsed.seq)) {
+        bucket.issuedBySeq.set(parsed.seq, parsed);
+      }
+      let fySet = fysByPrefixKey.get(parsed.prefixKey);
+      if (!fySet) {
+        fySet = new Set<string>();
+        fysByPrefixKey.set(parsed.prefixKey, fySet);
+      }
+      fySet.add(entry.fy);
     } else {
-      unparsed.push(numStr);
+      const bucket = ensureUnparsedBucket(entry.fy);
+      const normKey = entry.raw.toUpperCase();
+      if (!bucket.issuedByKey.has(normKey)) {
+        bucket.issuedByKey.set(normKey, entry.raw);
+      }
+    }
+  }
+
+  // 2. Ingest explicit confirmed cancellation records (never double-counting issued serials)
+  for (const rawEntry of confirmedCancelledDocuments) {
+    const entry = normalizeEntry(rawEntry);
+    if (!entry) continue;
+    const parsed = parseTrailingNumericDoc(entry.raw);
+    if (parsed) {
+      let targetFy = entry.fy;
+      if (!entry.explicitFy) {
+        const knownFys = fysByPrefixKey.get(parsed.prefixKey);
+        if (knownFys && knownFys.size === 1) {
+          targetFy = Array.from(knownFys)[0];
+        }
+      }
+      const bucket = ensureNumericBucket(targetFy, parsed);
+      if (!bucket.issuedBySeq.has(parsed.seq) && !bucket.cancelledBySeq.has(parsed.seq)) {
+        bucket.cancelledBySeq.set(parsed.seq, parsed);
+      }
+    } else {
+      const bucket = ensureUnparsedBucket(entry.fy);
+      const normKey = entry.raw.toUpperCase();
+      if (!bucket.issuedByKey.has(normKey) && !bucket.cancelledByKey.has(normKey)) {
+        bucket.cancelledByKey.set(normKey, entry.raw);
+      }
     }
   }
 
   const rows: DocsRow[] = [];
-  for (const [, list] of Array.from(seriesMap.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
-    list.sort((a, b) => a.num - b.num || a.raw.localeCompare(b.raw));
+  const reviews: Gstr1DocsSeriesReview[] = [];
+
+  // 3. Evaluate numeric series deterministically sorted by (fy, prefixKey)
+  const sortedNumericBuckets = Array.from(numericBuckets.values()).sort(
+    (a, b) => a.fy.localeCompare(b.fy) || a.prefixKey.localeCompare(b.prefixKey)
+  );
+
+  for (const bucket of sortedNumericBuckets) {
+    const presentSeqs = Array.from(
+      new Set<number>([
+        ...bucket.issuedBySeq.keys(),
+        ...bucket.cancelledBySeq.keys(),
+      ])
+    ).sort((a, b) => a - b);
+
+    if (presentSeqs.length === 0) continue;
+
+    const firstSeq = presentSeqs[0];
+    const lastSeq = presentSeqs[presentSeqs.length - 1];
+    const firstDoc = (bucket.issuedBySeq.get(firstSeq) ?? bucket.cancelledBySeq.get(firstSeq))!;
+    const lastDoc = (bucket.issuedBySeq.get(lastSeq) ?? bucket.cancelledBySeq.get(lastSeq))!;
+
+    const allObservedDocs = [
+      ...bucket.issuedBySeq.values(),
+      ...bucket.cancelledBySeq.values(),
+    ];
+    const hasLeadingZero = allObservedDocs.some(
+      (doc) => doc.digitsStr.length > 1 && doc.digitsStr.startsWith('0')
+    );
+    const padWidth = hasLeadingZero
+      ? Math.min(...allObservedDocs.map((doc) => doc.digitsStr.length))
+      : 0;
+    const displayPrefix = firstDoc.prefix;
+
+    const detectedSpanTotal = lastSeq - firstSeq + 1;
+    const netIssued = bucket.issuedBySeq.size;
+    const confirmedCancelledDocs = Array.from(bucket.cancelledBySeq.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([, doc]) => doc.raw);
+    const explicitCancelledRecordCount = confirmedCancelledDocs.length;
+    const unverifiedGapCount = Math.max(
+      0,
+      detectedSpanTotal - netIssued - explicitCancelledRecordCount
+    );
+
+    const seriesKey = `${natureOfDocument}::${bucket.fy}::${bucket.prefixKey}`;
+    const seriesDecisions = decisionsBySeries.get(seriesKey);
+
+    // Build contiguous missing serial ranges in O(K) and evaluate each range's explicit review status
+    const missingRanges: Gstr1DocsMissingRange[] = [];
+    const missingSerialsSample: string[] = [];
+    let reviewerConfirmedCancelledGapCount = 0;
+    let pendingReviewGapCount = 0;
+    let unrecordedMissingGapCount = 0;
+    let unusedExcludedGapCount = 0;
+
+    for (let i = 0; i < presentSeqs.length - 1; i++) {
+      const gapStart = presentSeqs[i] + 1;
+      const gapEnd = presentSeqs[i + 1] - 1;
+      if (gapEnd < gapStart) continue;
+      const count = gapEnd - gapStart + 1;
+      const fromLabel = formatSeriesSerial(displayPrefix, gapStart, padWidth);
+      const toLabel = formatSeriesSerial(displayPrefix, gapEnd, padWidth);
+      const rangeKey = `${fromLabel}..${toLabel}`;
+      const decision = seriesDecisions?.get(rangeKey);
+      const status: Gstr1DocsGapStatus = decision?.status ?? 'pending_review';
+
+      let rangeConfirmedCancelled = 0;
+      let rangeUnusedExcluded = 0;
+
+      if (status === 'confirmed_cancelled') {
+        const requested = decision?.confirmedCancelledCount;
+        rangeConfirmedCancelled =
+          requested !== undefined ? Math.min(count, Math.max(0, requested)) : count;
+        rangeUnusedExcluded = count - rangeConfirmedCancelled;
+        reviewerConfirmedCancelledGapCount += rangeConfirmedCancelled;
+        unusedExcludedGapCount += rangeUnusedExcluded;
+      } else if (status === 'unused_unissued') {
+        rangeUnusedExcluded = count;
+        unusedExcludedGapCount += count;
+      } else if (status === 'unrecorded_missing') {
+        unrecordedMissingGapCount += count;
+      } else {
+        // 'pending_review': MUST NOT contribute to Cancelled; blocks export until reviewed
+        pendingReviewGapCount += count;
+      }
+
+      missingRanges.push({
+        rangeKey,
+        from: fromLabel,
+        to: toLabel,
+        count,
+        status,
+        confirmedCancelledCount: rangeConfirmedCancelled,
+        unusedExcludedCount: rangeUnusedExcluded,
+      });
+
+      if (missingSerialsSample.length < MAX_MISSING_SERIALS_SAMPLE) {
+        const remainingCapacity = MAX_MISSING_SERIALS_SAMPLE - missingSerialsSample.length;
+        const emitCount = Math.min(count, remainingCapacity);
+        for (let offset = 0; offset < emitCount; offset++) {
+          missingSerialsSample.push(formatSeriesSerial(displayPrefix, gapStart + offset, padWidth));
+        }
+      }
+    }
+
+    // Strict safety rule: ONLY explicit cancellation records + reviewer-confirmed cancelled gaps
+    // contribute to Cancelled. Pending, unused/unissued, and unrecorded gaps contribute 0.
+    const confirmedCancelledCount =
+      explicitCancelledRecordCount + reviewerConfirmedCancelledGapCount;
+    const cancelled = confirmedCancelledCount;
+
+    // Strict invariant: Total Number === Cancelled + Net Issued
+    const totalNumber = netIssued + cancelled;
+
+    const needsReview = pendingReviewGapCount > 0 || unrecordedMissingGapCount > 0;
+    const isOverridden = missingRanges.some((r) => r.status !== 'pending_review');
+
     rows.push({
       natureOfDocument,
-      srNoFrom: list[0].raw,
-      srNoTo: list[list.length - 1].raw,
-      totalNumber: list.length,
-      cancelled: 0,
+      srNoFrom: firstDoc.raw,
+      srNoTo: lastDoc.raw,
+      totalNumber,
+      cancelled,
+    });
+
+    reviews.push({
+      seriesKey,
+      natureOfDocument,
+      financialYear: bucket.fy === 'UNSPECIFIED' ? '' : bucket.fy,
+      prefix: displayPrefix,
+      srNoFrom: firstDoc.raw,
+      srNoTo: lastDoc.raw,
+      totalNumber,
+      netIssued,
+      cancelled,
+      detectedSpanTotal,
+      confirmedCancelledCount,
+      explicitCancelledRecordCount,
+      reviewerConfirmedCancelledGapCount,
+      confirmedCancelledNumbers: confirmedCancelledDocs,
+      unverifiedGapCount,
+      pendingReviewGapCount,
+      unrecordedMissingGapCount,
+      unusedExcludedGapCount,
+      missingRanges,
+      missingSerialsSample,
+      hasMoreMissingSerials: unverifiedGapCount > missingSerialsSample.length,
+      needsReview,
+      isOverridden,
     });
   }
 
-  if (unparsed.length > 0) {
-    unparsed.sort();
+  // 4. Evaluate non-numeric / unparsed documents per FY (never infer numeric gaps)
+  const sortedUnparsedBuckets = Array.from(unparsedBuckets.values()).sort((a, b) =>
+    a.fy.localeCompare(b.fy)
+  );
+  for (const bucket of sortedUnparsedBuckets) {
+    const issuedList = Array.from(bucket.issuedByKey.values()).sort((a, b) => a.localeCompare(b));
+    const cancelledList = Array.from(bucket.cancelledByKey.values()).sort((a, b) => a.localeCompare(b));
+    const allSorted = [...issuedList, ...cancelledList].sort((a, b) => a.localeCompare(b));
+    if (allSorted.length === 0) continue;
+
+    const netIssued = issuedList.length;
+    const cancelled = cancelledList.length;
+    const totalNumber = netIssued + cancelled;
+    const seriesKey = `${natureOfDocument}::${bucket.fy}::__UNPARSED__`;
+
     rows.push({
       natureOfDocument,
-      srNoFrom: unparsed[0],
-      srNoTo: unparsed[unparsed.length - 1],
-      totalNumber: unparsed.length,
-      cancelled: 0,
+      srNoFrom: allSorted[0],
+      srNoTo: allSorted[allSorted.length - 1],
+      totalNumber,
+      cancelled,
+    });
+
+    reviews.push({
+      seriesKey,
+      natureOfDocument,
+      financialYear: bucket.fy === 'UNSPECIFIED' ? '' : bucket.fy,
+      prefix: '',
+      srNoFrom: allSorted[0],
+      srNoTo: allSorted[allSorted.length - 1],
+      totalNumber,
+      netIssued,
+      cancelled,
+      detectedSpanTotal: totalNumber,
+      confirmedCancelledCount: cancelled,
+      explicitCancelledRecordCount: cancelled,
+      reviewerConfirmedCancelledGapCount: 0,
+      confirmedCancelledNumbers: cancelledList,
+      unverifiedGapCount: 0,
+      pendingReviewGapCount: 0,
+      unrecordedMissingGapCount: 0,
+      unusedExcludedGapCount: 0,
+      missingRanges: [],
+      missingSerialsSample: [],
+      hasMoreMissingSerials: false,
+      needsReview: false,
+      isOverridden: false,
     });
   }
 
-  return rows;
+  return { rows, reviews };
+}
+
+export function buildDocsSeriesRows(
+  natureOfDocument: string,
+  docNumbers: Array<string | DocsDocumentEntry>,
+  options?: {
+    confirmedCancelledDocuments?: Array<string | DocsDocumentEntry>;
+    overrides?: Gstr1DocsSeriesOverride[];
+  }
+): DocsRow[] {
+  return buildDocsSeriesAnalysis({
+    natureOfDocument,
+    issuedDocuments: docNumbers,
+    confirmedCancelledDocuments: options?.confirmedCancelledDocuments,
+    overrides: options?.overrides,
+  }).rows;
 }
 
 function accumulateSingleItemIntoHsnMap(
@@ -680,8 +1078,18 @@ export function previewAndValidateGstr1(params: {
   activeTemplate: Gstr1TemplateRecord | null;
   rules?: Gstr1ClassificationRules;
   roundOffTolerance?: number;
+  cancelledDocuments?: Gstr1CancelledDocumentInput[];
+  docsOverrides?: Gstr1DocsSeriesOverride[];
 }): Gstr1PreparedData {
-  const { client, salesInvoices, creditDebitNotes, activeTemplate, rules } = params;
+  const {
+    client,
+    salesInvoices,
+    creditDebitNotes,
+    activeTemplate,
+    rules,
+    cancelledDocuments = [],
+    docsOverrides = [],
+  } = params;
   const tolerance = new Decimal(params.roundOffTolerance ?? 1.0);
   const supplierStateCode =
     client.stateCode || validateGstin(client.gstin).stateCode || '';
@@ -798,9 +1206,9 @@ export function previewAndValidateGstr1(params: {
   let totalCess = new Decimal(0);
   let hasMissingHsn = false;
 
-  const issuedSalesInvoiceNumbers: string[] = [];
-  const issuedCreditNoteNumbers: string[] = [];
-  const issuedDebitNoteNumbers: string[] = [];
+  const issuedSalesInvoiceDocs: DocsDocumentEntry[] = [];
+  const issuedCreditNoteDocs: DocsDocumentEntry[] = [];
+  const issuedDebitNoteDocs: DocsDocumentEntry[] = [];
 
   const accumulateHsn = (
     items: InvoiceLineItem[],
@@ -1021,7 +1429,7 @@ export function previewAndValidateGstr1(params: {
           cessAmount: toNum(rb.cessAmount),
         });
       }
-      issuedSalesInvoiceNumbers.push(docNo);
+      issuedSalesInvoiceDocs.push({ documentNumber: docNo, financialYear: inv.financialYear });
       accumulateHsn(inv.items, 1, 'b2b', docNo, 'invoice', inv.id);
     } else if (cls.bucket === 'b2cl') {
       for (const rb of rateBuckets) {
@@ -1037,7 +1445,7 @@ export function previewAndValidateGstr1(params: {
           ecommerceGstin: ecomGstin,
         });
       }
-      issuedSalesInvoiceNumbers.push(docNo);
+      issuedSalesInvoiceDocs.push({ documentNumber: docNo, financialYear: inv.financialYear });
       accumulateHsn(inv.items, 1, 'b2c', docNo, 'invoice', inv.id);
     } else if (cls.bucket === 'b2cs') {
       const b2csType: 'E' | 'OE' = ecomGstin ? 'E' : 'OE';
@@ -1059,7 +1467,7 @@ export function previewAndValidateGstr1(params: {
         group.taxableValue = group.taxableValue.plus(rb.taxableValue);
         group.cessAmount = group.cessAmount.plus(rb.cessAmount);
       }
-      issuedSalesInvoiceNumbers.push(docNo);
+      issuedSalesInvoiceDocs.push({ documentNumber: docNo, financialYear: inv.financialYear });
       accumulateHsn(inv.items, 1, 'b2c', docNo, 'invoice', inv.id);
     } else if (cls.bucket === 'cdnr') {
       const nType: 'C' | 'D' = inv.docType === 'Credit Note' ? 'C' : 'D';
@@ -1080,8 +1488,11 @@ export function previewAndValidateGstr1(params: {
           cessAmount: toNum(rb.cessAmount),
         });
       }
-      if (nType === 'C') issuedCreditNoteNumbers.push(docNo);
-      else issuedDebitNoteNumbers.push(docNo);
+      if (nType === 'C') {
+        issuedCreditNoteDocs.push({ documentNumber: docNo, financialYear: inv.financialYear });
+      } else {
+        issuedDebitNoteDocs.push({ documentNumber: docNo, financialYear: inv.financialYear });
+      }
       accumulateHsn(inv.items, nType === 'C' ? -1 : 1, 'b2b', docNo, 'invoice', inv.id);
     } else if (cls.bucket === 'cdnur') {
       const nType: 'C' | 'D' = inv.docType === 'Credit Note' ? 'C' : 'D';
@@ -1099,8 +1510,11 @@ export function previewAndValidateGstr1(params: {
           cessAmount: toNum(rb.cessAmount),
         });
       }
-      if (nType === 'C') issuedCreditNoteNumbers.push(docNo);
-      else issuedDebitNoteNumbers.push(docNo);
+      if (nType === 'C') {
+        issuedCreditNoteDocs.push({ documentNumber: docNo, financialYear: inv.financialYear });
+      } else {
+        issuedDebitNoteDocs.push({ documentNumber: docNo, financialYear: inv.financialYear });
+      }
       accumulateHsn(inv.items, nType === 'C' ? -1 : 1, 'b2c', docNo, 'invoice', inv.id);
     }
 
@@ -1280,8 +1694,11 @@ export function previewAndValidateGstr1(params: {
       accumulateHsn(note.items, sign, 'b2c', docNo, recType, note.id);
     }
 
-    if (nTypeCode === 'C') issuedCreditNoteNumbers.push(docNo);
-    else issuedDebitNoteNumbers.push(docNo);
+    if (nTypeCode === 'C') {
+      issuedCreditNoteDocs.push({ documentNumber: docNo, financialYear: note.financialYear });
+    } else {
+      issuedDebitNoteDocs.push({ documentNumber: docNo, financialYear: note.financialYear });
+    }
 
     totalTaxable = totalTaxable.plus(sumRateTaxable.times(sign));
     totalInvoiceVal = totalInvoiceVal.plus(noteValDec.times(sign));
@@ -1325,11 +1742,94 @@ export function previewAndValidateGstr1(params: {
   const hsnB2bRows = finalizeHsnRows(hsnB2bMap);
   const hsnB2cRows = finalizeHsnRows(hsnB2cMap);
 
+  const cancelledByNature = (nature: Gstr1DocsNatureOfDocument): DocsDocumentEntry[] =>
+    cancelledDocuments
+      .filter((c) => c.natureOfDocument === nature && Boolean(c.documentNumber?.trim()))
+      .map((c) => ({
+        documentNumber: c.documentNumber.trim(),
+        financialYear: c.financialYear?.trim() || undefined,
+      }));
+
+  const salesDocsAnalysis = buildDocsSeriesAnalysis({
+    natureOfDocument: 'Invoices for outward supply',
+    issuedDocuments: issuedSalesInvoiceDocs,
+    confirmedCancelledDocuments: cancelledByNature('Invoices for outward supply'),
+    overrides: docsOverrides,
+  });
+  const creditDocsAnalysis = buildDocsSeriesAnalysis({
+    natureOfDocument: 'Credit Note',
+    issuedDocuments: issuedCreditNoteDocs,
+    confirmedCancelledDocuments: cancelledByNature('Credit Note'),
+    overrides: docsOverrides,
+  });
+  const debitDocsAnalysis = buildDocsSeriesAnalysis({
+    natureOfDocument: 'Debit Note',
+    issuedDocuments: issuedDebitNoteDocs,
+    confirmedCancelledDocuments: cancelledByNature('Debit Note'),
+    overrides: docsOverrides,
+  });
+
   const docsRows: DocsRow[] = [
-    ...buildDocsSeriesRows('Invoices for outward supply', issuedSalesInvoiceNumbers),
-    ...buildDocsSeriesRows('Credit Note', issuedCreditNoteNumbers),
-    ...buildDocsSeriesRows('Debit Note', issuedDebitNoteNumbers),
+    ...salesDocsAnalysis.rows,
+    ...creditDocsAnalysis.rows,
+    ...debitDocsAnalysis.rows,
   ];
+  const docsSeriesReview: Gstr1DocsSeriesReview[] = [
+    ...salesDocsAnalysis.reviews,
+    ...creditDocsAnalysis.reviews,
+    ...debitDocsAnalysis.reviews,
+  ];
+
+  // Enforce strict Table 13 (DOCS) gap review safeguards:
+  // 1. Unverified missing ranges ('pending_review') BLOCK export and NEVER auto-count as Cancelled.
+  // 2. Ranges flagged 'unrecorded_missing' BLOCK export until missing invoices are uploaded & verified.
+  // 3. Ranges marked 'unused_unissued' do NOT contribute to Cancelled and are noted in warnings.
+  for (const series of docsSeriesReview) {
+    if (series.unverifiedGapCount <= 0) continue;
+    const recordType: Gstr1ValidationFinding['recordType'] =
+      series.natureOfDocument === 'Credit Note'
+        ? 'credit_note'
+        : series.natureOfDocument === 'Debit Note'
+          ? 'debit_note'
+          : 'invoice';
+    const fySuffix = series.financialYear ? ` (FY ${series.financialYear})` : '';
+
+    if (series.pendingReviewGapCount > 0) {
+      const pendingRanges = series.missingRanges.filter((r) => r.status === 'pending_review');
+      const rangeSummary = formatMissingRangesSummary(pendingRanges);
+      const rangePart = rangeSummary ? ` [${rangeSummary}]` : '';
+      blockingErrors.push({
+        recordType,
+        documentNumber: `${series.srNoFrom}..${series.srNoTo}`,
+        severity: 'error',
+        code: 'DOCS_GAP_REVIEW_REQUIRED',
+        message: `Table 13 (DOCS) — ${series.natureOfDocument}${fySuffix}: ${series.pendingReviewGapCount} missing serial number(s) across ${pendingRanges.length} range(s) between ${series.srNoFrom} and ${series.srNoTo}${rangePart} are pending review. Missing numbers are NOT automatically counted as Cancelled. Review every missing range and assign a status (Confirmed Cancelled or Unused/Unissued) before exporting GSTR-1.`,
+      });
+    }
+
+    if (series.unrecordedMissingGapCount > 0) {
+      const unrecordedRanges = series.missingRanges.filter((r) => r.status === 'unrecorded_missing');
+      const rangeSummary = formatMissingRangesSummary(unrecordedRanges);
+      const rangePart = rangeSummary ? ` [${rangeSummary}]` : '';
+      blockingErrors.push({
+        recordType,
+        documentNumber: `${series.srNoFrom}..${series.srNoTo}`,
+        severity: 'error',
+        code: 'DOCS_MISSING_INVOICES_UNRECORDED',
+        message: `Table 13 (DOCS) — ${series.natureOfDocument}${fySuffix}: ${series.unrecordedMissingGapCount} missing serial number(s)${rangePart} are marked as unrecorded/missing invoices. Upload and verify those invoices (or reclassify the range if not issued) before exporting GSTR-1.`,
+      });
+    }
+
+    if (series.unusedExcludedGapCount > 0) {
+      warnings.push({
+        recordType,
+        documentNumber: `${series.srNoFrom}..${series.srNoTo}`,
+        severity: 'warning',
+        code: 'DOCS_GAP_REVIEW_EXCLUDED',
+        message: `Table 13 (DOCS) — ${series.natureOfDocument}${fySuffix}: ${series.unusedExcludedGapCount} unused/unissued serial number(s) between ${series.srNoFrom} and ${series.srNoTo} excluded from Cancelled per reviewer classification (Total=${series.totalNumber}, Cancelled=${series.cancelled}, Net Issued=${series.netIssued}).`,
+      });
+    }
+  }
 
   const datasets: Record<Gstr1DatasetKey, CanonicalGstr1Row[]> = {
     b2b_sez_de: b2bRows as unknown as CanonicalGstr1Row[],
@@ -1393,6 +1893,7 @@ export function previewAndValidateGstr1(params: {
           clearedOnlySheetNames: templateValidationMeta.clearedOnlySheetNames,
         }
       : {}),
+    docsSeriesReview,
     totalTaxableValue: fmt2(totalTaxable),
     totalInvoiceValue: fmt2(totalInvoiceVal),
     totalIgst: fmt2(totalIgst),
@@ -1453,6 +1954,14 @@ export async function populateGstr1TemplateWorkbook(params: {
   });
   if (guardErrors.length > 0) {
     throw new Error(guardErrors[0].message);
+  }
+
+  // Enforce identical Table 13 (DOCS) gap-review blocker even if caller invokes workbook population directly
+  const docsBlocker = prepared.summary.blockingErrors.find(
+    (e) => e.code === 'DOCS_GAP_REVIEW_REQUIRED' || e.code === 'DOCS_MISSING_INVOICES_UNRECORDED'
+  );
+  if (docsBlocker) {
+    throw new Error(docsBlocker.message);
   }
 
   const patches: OoxmlSheetPatch[] = [];
@@ -1539,6 +2048,8 @@ export async function generateAndSaveGstr1Excel(params: {
   activeTemplate: Gstr1TemplateRecord;
   rules?: Gstr1ClassificationRules;
   roundOffTolerance?: number;
+  cancelledDocuments?: Gstr1CancelledDocumentInput[];
+  docsOverrides?: Gstr1DocsSeriesOverride[];
 }): Promise<{
   exportId: string;
   filename: string;
@@ -1553,6 +2064,8 @@ export async function generateAndSaveGstr1Excel(params: {
     activeTemplate: params.activeTemplate,
     rules: params.rules,
     roundOffTolerance: params.roundOffTolerance,
+    cancelledDocuments: params.cancelledDocuments,
+    docsOverrides: params.docsOverrides,
   });
 
   if (!prepared.summary.canExport) {

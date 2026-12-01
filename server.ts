@@ -45,6 +45,16 @@ import {
   validateGstr1TemplateMapping,
 } from './src/server/gstr1Template.ts';
 import { GSTR1_DATASET_REGISTRY } from './src/shared/gstr1DatasetRegistry.ts';
+import {
+  acquireBulkDeleteClientLock,
+  applyBulkInvoiceDeletionToState,
+  BulkDeleteHttpError,
+  getCachedIdempotentBulkDelete,
+  parseBulkDeleteRequest,
+  previewBulkInvoiceDeletion,
+  releaseBulkDeleteClientLock,
+  storeIdempotentBulkDelete,
+} from './src/server/invoiceBulkDelete.ts';
 import { processNotePdfBatchWithGemini } from './src/server/noteExtractor.ts';
 import {
   ChunkExtractionPartialError,
@@ -97,6 +107,11 @@ import {
   type DocumentCategory,
   type ExtractedInvoice,
   type ExtractionJobStatus,
+  type Gstr1CancelledDocumentInput,
+  type Gstr1DocsGapStatus,
+  type Gstr1DocsNatureOfDocument,
+  type Gstr1DocsRangeDecision,
+  type Gstr1DocsSeriesOverride,
   type Gstr1ExportRecord,
   type Gstr1TemplateRecord,
   type ReconciliationRun,
@@ -1648,6 +1663,79 @@ app.post(
   }
 );
 
+app.post(
+  '/api/clients/:clientId/invoices/bulk-delete/preview',
+  requireAuth,
+  async (req: AuthRequest, res) => {
+    const clientId = assertClientAccess(req, res);
+    if (!clientId || !req.user) return;
+
+    try {
+      const db = await readDb();
+      const preview = previewBulkInvoiceDeletion(db, clientId, req.user.role, req.body);
+      res.json(preview);
+    } catch (err) {
+      if (err instanceof BulkDeleteHttpError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      console.error('Bulk delete preview error:', err);
+      res.status(500).json({ error: 'Failed to prepare bulk deletion preview.' });
+    }
+  }
+);
+
+app.post(
+  '/api/clients/:clientId/invoices/bulk-delete',
+  requireAuth,
+  async (req: AuthRequest, res) => {
+    const clientId = assertClientAccess(req, res);
+    if (!clientId || !req.user) return;
+
+    let parsedReq;
+    try {
+      parsedReq = parseBulkDeleteRequest(req.body);
+    } catch (err) {
+      if (err instanceof BulkDeleteHttpError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(400).json({ error: 'Invalid bulk deletion request.' });
+      return;
+    }
+
+    const cached = getCachedIdempotentBulkDelete(req.user.id, clientId, parsedReq.requestId);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
+    if (!acquireBulkDeleteClientLock(clientId)) {
+      res.status(409).json({
+        error: 'Another bulk deletion is already in progress for this client. Please wait a moment and try again.',
+      });
+      return;
+    }
+
+    try {
+      const result = await updateDb((state) =>
+        applyBulkInvoiceDeletionToState(state, clientId, req.user!.role, parsedReq)
+      );
+      storeIdempotentBulkDelete(req.user.id, clientId, parsedReq.requestId, result);
+      res.json(result);
+    } catch (err) {
+      if (err instanceof BulkDeleteHttpError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      console.error('Bulk delete invoices error:', err);
+      res.status(500).json({ error: 'Failed to bulk delete invoices.' });
+    } finally {
+      releaseBulkDeleteClientLock(clientId);
+    }
+  }
+);
+
 app.delete(
   '/api/clients/:clientId/invoices/:invoiceId',
   requireAuth,
@@ -1666,6 +1754,17 @@ app.delete(
         );
         const dupMap = new Map(sameScope.map((i) => [i.id, i]));
         state.invoices = state.invoices.map((i) => dupMap.get(i.id) || i);
+
+        // Keep parent batch invoiceCount accurate without modifying PDF or other batch metadata
+        const parentBatch = state.batches.find(
+          (b) => b.id === target.batchId && b.clientId === clientId
+        );
+        if (parentBatch) {
+          parentBatch.invoiceCount = state.invoices.filter(
+            (i) => i.clientId === clientId && i.batchId === parentBatch.id
+          ).length;
+          parentBatch.updatedAt = new Date().toISOString();
+        }
         return true;
       });
 
@@ -2921,6 +3020,72 @@ app.get('/api/clients/:clientId/gstr1/exports', requireAuth, async (req: AuthReq
   }
 });
 
+const ALLOWED_DOCS_NATURES = new Set<Gstr1DocsNatureOfDocument>([
+  'Invoices for outward supply',
+  'Credit Note',
+  'Debit Note',
+]);
+
+const ALLOWED_DOCS_GAP_STATUSES = new Set<Gstr1DocsGapStatus>([
+  'pending_review',
+  'confirmed_cancelled',
+  'unused_unissued',
+  'unrecorded_missing',
+]);
+
+function parseGstr1DocsOverrides(raw: unknown): Gstr1DocsSeriesOverride[] {
+  if (!Array.isArray(raw)) return [];
+  const result: Gstr1DocsSeriesOverride[] = [];
+  for (const item of raw.slice(0, 200)) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const seriesKey = typeof rec.seriesKey === 'string' ? rec.seriesKey.trim().slice(0, 240) : '';
+    if (!seriesKey || !Array.isArray(rec.rangeDecisions)) continue;
+    const rangeDecisions: Gstr1DocsRangeDecision[] = [];
+    for (const rawDec of rec.rangeDecisions.slice(0, 500)) {
+      if (!rawDec || typeof rawDec !== 'object') continue;
+      const dec = rawDec as Record<string, unknown>;
+      const rangeKey = typeof dec.rangeKey === 'string' ? dec.rangeKey.trim().slice(0, 200) : '';
+      const status = typeof dec.status === 'string' ? dec.status.trim() : '';
+      if (!rangeKey || !ALLOWED_DOCS_GAP_STATUSES.has(status as Gstr1DocsGapStatus)) continue;
+      const hasCount = dec.confirmedCancelledCount !== undefined && dec.confirmedCancelledCount !== null;
+      const countNum = hasCount ? Number(dec.confirmedCancelledCount) : NaN;
+      rangeDecisions.push({
+        rangeKey,
+        status: status as Gstr1DocsGapStatus,
+        ...(hasCount && Number.isFinite(countNum) && countNum >= 0
+          ? { confirmedCancelledCount: Math.trunc(countNum) }
+          : {}),
+      });
+    }
+    if (rangeDecisions.length > 0) {
+      result.push({ seriesKey, rangeDecisions });
+    }
+  }
+  return result;
+}
+
+function parseGstr1CancelledDocuments(raw: unknown): Gstr1CancelledDocumentInput[] {
+  if (!Array.isArray(raw)) return [];
+  const result: Gstr1CancelledDocumentInput[] = [];
+  for (const item of raw.slice(0, 2000)) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const nature = typeof rec.natureOfDocument === 'string' ? rec.natureOfDocument.trim() : '';
+    const documentNumber =
+      typeof rec.documentNumber === 'string' ? rec.documentNumber.trim().slice(0, 80) : '';
+    const financialYear =
+      typeof rec.financialYear === 'string' ? rec.financialYear.trim().slice(0, 20) : undefined;
+    if (!ALLOWED_DOCS_NATURES.has(nature as Gstr1DocsNatureOfDocument) || !documentNumber) continue;
+    result.push({
+      natureOfDocument: nature as Gstr1DocsNatureOfDocument,
+      documentNumber,
+      ...(financialYear ? { financialYear } : {}),
+    });
+  }
+  return result;
+}
+
 app.post('/api/clients/:clientId/gstr1/preview', requireAuth, async (req: AuthRequest, res) => {
   const clientId = assertClientAccess(req, res);
   if (!clientId) return;
@@ -2928,6 +3093,8 @@ app.post('/api/clients/:clientId/gstr1/preview', requireAuth, async (req: AuthRe
   try {
     const financialYear = req.body?.financialYear ? String(req.body.financialYear).trim() : undefined;
     const returnPeriod = req.body?.returnPeriod ? String(req.body.returnPeriod).trim() : undefined;
+    const docsOverrides = parseGstr1DocsOverrides(req.body?.docsOverrides);
+    const cancelledDocuments = parseGstr1CancelledDocuments(req.body?.cancelledDocuments);
 
     const db = await readDb();
     const client = db.clients.find((c) => c.id === clientId);
@@ -2958,6 +3125,8 @@ app.post('/api/clients/:clientId/gstr1/preview', requireAuth, async (req: AuthRe
       activeTemplate,
       rules: db.settings.gstr1Rules || DEFAULT_GSTR1_RULES,
       roundOffTolerance: tolerance,
+      cancelledDocuments,
+      docsOverrides,
     });
 
     res.json({
@@ -2977,6 +3146,8 @@ app.post('/api/clients/:clientId/gstr1/export', requireAuth, async (req: AuthReq
   try {
     const financialYear = req.body?.financialYear ? String(req.body.financialYear).trim() : undefined;
     const returnPeriod = req.body?.returnPeriod ? String(req.body.returnPeriod).trim() : undefined;
+    const docsOverrides = parseGstr1DocsOverrides(req.body?.docsOverrides);
+    const cancelledDocuments = parseGstr1CancelledDocuments(req.body?.cancelledDocuments);
 
     const db = await readDb();
     const client = db.clients.find((c) => c.id === clientId);
@@ -3020,6 +3191,8 @@ app.post('/api/clients/:clientId/gstr1/export', requireAuth, async (req: AuthReq
         activeTemplate,
         rules: db.settings.gstr1Rules || DEFAULT_GSTR1_RULES,
         roundOffTolerance: tolerance,
+        cancelledDocuments,
+        docsOverrides,
       });
 
     const record: Gstr1ExportRecord = {

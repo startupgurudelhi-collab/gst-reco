@@ -715,6 +715,11 @@ async function run() {
     stdio: 'inherit',
   });
 
+  console.log('13. Running Bulk Invoice & Processed Data Deletion tests...');
+  execFileSync(tsxBin, [path.resolve(process.cwd(), 'tests/bulkInvoiceDelete.test.ts')], {
+    stdio: 'inherit',
+  });
+
   console.log('ALL TESTS PASSED SUCCESSFULLY!');
 }
 

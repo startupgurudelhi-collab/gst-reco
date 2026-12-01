@@ -279,6 +279,7 @@ export default function App() {
           {nav === 'processing' && (
             <InvoiceProcessingView
               token={token}
+              userRole={user.role}
               clients={clients}
               activeClientId={activeClientId}
               onSelectClient={(id) => setActiveClientId(id)}
